@@ -22,6 +22,7 @@ def _read(name):
 
 
 COOKIE_JS, YOUTUBE_JS, NIGHT_JS = _read("cookie-reject.js"), _read("youtube.js"), _read("night.js")
+SCRIPTLETS_JS = _read("scriptlets.js")
 NIGHT_REMOVE_JS = "document.getElementById('__lw_night')?.remove();"
 PASSWORDS_JS = _read("passwords.js")
 PW_WORLD = "lightweb"  # mondo JavaScript separato: la pagina non può parlare con il gestore delle password
@@ -142,12 +143,17 @@ class BrowserTab:
 
     # ------------------------------------------------------------------ contenuti iniettati
     def apply_scripts(self):
+        import json
         s = self.win.app.settings
         self.ucm.remove_all_scripts()
         js = []
+        off = json.dumps([x.lower() for x in s["ShieldsDownSites"]])
+        data = self.win.app.adblock.scriptlet_data
+        if s["AdblockEnabled"] and data and SCRIPTLETS_JS:
+            # per primi: devono agire prima degli script della pagina (es. spot di Netflix)
+            js.append(SCRIPTLETS_JS.replace("__USER__", off).replace("__DATA__", data))
         if s["AutoRejectCookies"]:
-            import json
-            js.append(COOKIE_JS.replace("__OFF__", json.dumps([x.lower() for x in s["ShieldsDownSites"]])))
+            js.append(COOKIE_JS.replace("__OFF__", off))
         if s["AdblockEnabled"] and not s.is_shield_down("youtube.com"):
             js.append(YOUTUBE_JS)
         if s["NightMode"]:
@@ -1089,6 +1095,7 @@ class BrowserWindow(Gtk.ApplicationWindow):
         for t in self.tabs:
             t._filters_dirty = True
             t.apply_filters()
+            t.apply_scripts()   # nuove liste: nuovi scriptlet
         self.update_shield()
 
     def _on_quicklinks(self):

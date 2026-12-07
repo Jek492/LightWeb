@@ -18,6 +18,7 @@ $utf8 = New-Object Text.UTF8Encoding($false)
 [IO.File]::WriteAllText((Join-Path $out 'newtab.html'), (Get-RawString 'Pages.cs' 'Html'), $utf8)
 [IO.File]::WriteAllText((Join-Path $out 'cookie-reject.js'), (Get-RawString 'AdBlock\CookieReject.cs' 'Template'), $utf8)
 [IO.File]::WriteAllText((Join-Path $out 'youtube.js'), (Get-RawString 'AdBlock\FilterEngine.cs' 'YouTubeScript'), $utf8)
+[IO.File]::WriteAllText((Join-Path $out 'scriptlets.js'), (Get-RawString 'AdBlock\FilterEngine.cs' 'ScriptletTemplate'), $utf8)
 [IO.File]::WriteAllText((Join-Path $out 'night.js'), (Get-RawString 'Pages.cs' 'Script'), $utf8)
 # Icona: dal .ico di Windows due PNG per Linux (256 e 48 px)
 Add-Type -AssemblyName PresentationCore

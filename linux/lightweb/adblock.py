@@ -20,15 +20,24 @@ from gi.repository import GLib, WebKit2
 from . import paths
 from .stores import Signal
 
+UBO_BASE = "https://ublockorigin.github.io/uAssets/filters/"
+# Le liste predefinite di uBlock Origin / Brave: EasyList e le liste "uBlock filters"
 LISTS = [
     ("easylist", "https://easylist.to/easylist/easylist.txt"),
     ("easyprivacy", "https://easylist.to/easylist/easyprivacy.txt"),
     ("easylistitaly", "https://easylist-downloads.adblockplus.org/easylistitaly.txt"),
+    ("ubo-filters", UBO_BASE + "filters.txt"),
+    ("ubo-badware", UBO_BASE + "badware.txt"),
+    ("ubo-privacy", UBO_BASE + "privacy.txt"),
+    ("ubo-quick-fixes", UBO_BASE + "quick-fixes.txt"),
+    ("ubo-unbreak", UBO_BASE + "unbreak.txt"),
 ]
 MAX_AGE = 4 * 24 * 3600
 FILTERS_DIR = paths.DATA / "filters"
 STORE_DIR = paths.CACHE / "content-filters"
-CONVERTER_VERSION = "1"
+CONVERTER_VERSION = "2"
+# Direttive !#if delle liste di uBlock: WebKitGTK non è né Chromium né Firefox
+ENV_TRUE = set()
 
 TYPES = {
     "script": ["script"], "image": ["image"], "stylesheet": ["style-sheet"], "css": ["style-sheet"],
@@ -37,8 +46,170 @@ TYPES = {
 }
 ALL_TYPES = ["document", "image", "style-sheet", "script", "font", "raw", "svg-document", "media"]
 BAD_SELECTOR = ("{", "}", ":-abp-", ":has-text", ":xpath", ":matches-", ":upward", ":remove", ":style", ":contains",
-                ":min-text-length", ":watch-attr", ":others", ":if(", ":matches-path", ":matches-css", ":has(")
+                ":min-text-length", ":watch-attr", ":others", ":if(", ":if-not(", ":matches-path", ":matches-css", ":has(",
+                ":spath")
 _ascii = re.compile(r"^[\x20-\x7e]*$")
+_opts_ok = re.compile(r"^[a-z0-9~_,=|.\-]*$")
+
+
+# ---------------------------------------------------------------------- direttive delle liste
+
+def eval_condition(expr):
+    expr = expr.replace("(", "").replace(")", "")
+    for part in expr.split("||"):
+        ok = True
+        for t in part.split("&&"):
+            t = t.strip()
+            neg = t.startswith("!")
+            if neg:
+                t = t[1:].strip()
+            if (t in ENV_TRUE) == neg:
+                ok = False
+                break
+        if ok:
+            return True
+    return False
+
+
+def safe_include(name):
+    return bool(name) and "/" not in name and "\\" not in name and ".." not in name
+
+
+def includes_of(text):
+    return [ln[10:].strip() for ln in text.splitlines()
+            if ln.startswith("!#include ") and safe_include(ln[10:].strip())]
+
+
+def read_list(text, include_text, depth=0):
+    """Righe di una lista con le direttive applicate: blocchi !#if/!#else/!#endif e file !#include."""
+    stack = []
+    for raw in text.splitlines():
+        if raw.startswith("!#"):
+            ln = raw.strip()
+            if ln.startswith("!#if "):
+                stack.append(eval_condition(ln[5:]))
+                continue
+            if ln == "!#else":
+                if stack:
+                    stack.append(not stack.pop())
+                continue
+            if ln == "!#endif":
+                if stack:
+                    stack.pop()
+                continue
+            if ln.startswith("!#include "):
+                name = ln[10:].strip()
+                if all(stack) and depth < 3 and safe_include(name):
+                    inc = include_text(name)
+                    if inc:
+                        yield from read_list(inc, include_text, depth + 1)
+                continue
+        if all(stack):
+            yield raw
+
+
+def badfilter_target(line):
+    """La regola che una riga "...$badfilter" annulla."""
+    if "$" not in line:
+        return None
+    pat, opts = line.rsplit("$", 1)
+    o = [x.strip() for x in opts.split(",")]
+    if "badfilter" not in o:
+        return None
+    o = [x for x in o if x != "badfilter"]
+    return pat + ("$" + ",".join(o) if o else "")
+
+
+# ---------------------------------------------------------------------- scriptlet (+js)
+
+def split_scriptlet_args(body):
+    args, cur, i = [], [], 0
+    while i < len(body):
+        c = body[i]
+        if c == "\\" and i + 1 < len(body) and body[i + 1] == ",":
+            cur.append(",")
+            i += 2
+            continue
+        if c == ",":
+            args.append("".join(cur))
+            cur = []
+        else:
+            cur.append(c)
+        i += 1
+    args.append("".join(cur))
+    out = []
+    for a in args:
+        a = a.strip()
+        if len(a) >= 2 and a[0] in "'\"`" and a[-1] == a[0]:
+            a = a[1:-1]
+        out.append(a)
+    if out and out[0].endswith(".js"):
+        out[0] = out[0][:-3]
+    while len(out) > 1 and out[-1] == "":
+        out.pop()
+    return out
+
+
+def _scriptlet_domain_ok(d):
+    if not d or "/" in d or not _ascii.match(d):
+        return False
+    return "*" not in d or (d.endswith(".*") and d.index("*") == len(d) - 1)
+
+
+def parse_scriptlet(line, scriptlets, exceptions):
+    """sito##+js(...) / sito#@#+js(...): aggiunge alle mappe sito -> chiamate. True se era uno scriptlet."""
+    i = line.find("#@#+js(")
+    exc = i >= 0
+    if not exc:
+        i = line.find("##+js(")
+        if i < 0:
+            return False
+    body = line[i + (7 if exc else 6):]
+    domains = line[:i]
+    if not body.endswith(")") or not domains:
+        return True
+    args = split_scriptlet_args(body[:-1])
+    if args[0].startswith("trusted-") or any("\n" in a or "\t" in a for a in args):
+        return True
+    call = "\t".join(args)
+    for d in domains.split(","):
+        d = d.strip().lower()
+        neg = d.startswith("~")
+        if neg:
+            d = d[1:]
+        if _scriptlet_domain_ok(d):
+            (exceptions if exc or neg else scriptlets).setdefault(d, []).append(call)
+    return True
+
+
+def _b36(n):
+    s = ""
+    while True:
+        n, r = divmod(n, 36)
+        s = "0123456789abcdefghijklmnopqrstuvwxyz"[r] + s
+        if not n:
+            return s
+
+
+def pack_scriptlets(scriptlets, exceptions):
+    """Dati compatti per scriptlets.js (stesso formato di Windows): T = chiamate distinte, S/E = sito -> posizioni."""
+    table, offsets = ["\n"], {}
+    size = [1]
+
+    def pack(d):
+        out = ["\n"]
+        for host, calls in d.items():
+            offs = []
+            for c in dict.fromkeys(calls):
+                if c not in offsets:
+                    offsets[c] = size[0]
+                    table.append(c + "\n")
+                    size[0] += len(c.encode("utf-16-le")) // 2 + 1   # posizioni come in JavaScript (UTF-16)
+                offs.append(_b36(offsets[c]))
+            out.append(host + "\t" + ",".join(offs) + "\n")
+        return "".join(out)
+    s, e = pack(scriptlets), pack(exceptions)
+    return "const T=%s,S=%s,E=%s;" % (json.dumps("".join(table)), json.dumps(s), json.dumps(e))
 
 
 def _domain_ok(d):
@@ -69,15 +240,25 @@ def _regex(body, host_anchor, start_anchor, end_anchor):
     return rx or ".*"
 
 
-def convert(lines, cosmetic=True):
-    """Da righe Adblock Plus a regole di WebKit. Restituisce (lista di regole, numero di regole lette)."""
+def convert(lines, cosmetic=True, shared_exceptions=(), shared_cos_except=frozenset(), bad=frozenset()):
+    """Da righe Adblock Plus a regole di WebKit. Restituisce (lista di regole, numero di regole lette).
+
+    In WebKit le eccezioni valgono solo dentro la stessa lista: shared_exceptions sono le righe "@@" delle
+    altre liste (es. uBlock unbreak che corregge EasyList), shared_cos_except i "#@#" di tutte, bad le
+    regole annullate con $badfilter.
+    """
     blocks, allows, important, page_allows = [], [], [], []
-    generic, generic_except = [], set()
+    generic, generic_except = [], set(shared_cos_except)
     site = {}
     count = 0
-    for raw in lines:
-        line = raw.strip()
-        if not line or line[0] in "![":
+    own = [ln.strip() for ln in lines]
+    n_own = len(own)
+    for idx, line in enumerate(own + list(shared_exceptions)):
+        mine = idx < n_own   # le eccezioni prese dalle altre liste non si contano due volte
+        if not line or line[0] in "![" or line in bad or "badfilter" in line:
+            continue
+        # --- scriptlet: gestiti a parte (scriptlets.js)
+        if "+js(" in line and ("##+js(" in line or "#@#+js(" in line):
             continue
         # --- cosmetici
         if "#@#" in line:
@@ -87,18 +268,18 @@ def convert(lines, cosmetic=True):
             continue
         if "##" in line:
             doms, sel = line.split("##", 1)
-            if not sel or sel.startswith("+js") or any(b in sel for b in BAD_SELECTOR) or not _ascii.match(sel):
+            if not sel or sel[0] == "^" or sel.startswith("+js") or any(b in sel for b in BAD_SELECTOR) or not _ascii.match(sel):
                 continue
             if not doms:
                 generic.append(sel)
-                count += 1
+                count += mine
                 continue
             for d in doms.split(","):
                 d = d.strip().lower()
                 if d.startswith("~") or not _domain_ok(d):
                     continue
                 site.setdefault(d, []).append(sel)
-                count += 1
+                count += mine
             continue
 
         # --- rete
@@ -108,8 +289,10 @@ def convert(lines, cosmetic=True):
         opts = ""
         if "$" in line:
             pat, opts = line.rsplit("$", 1)
-            if not re.match(r"^[a-z0-9~_,=|.\-]*$", opts.lower()):  # "$" dentro l'indirizzo
-                pat, opts = line, ""
+            if not _opts_ok.match(opts.lower()):
+                # opzioni con valori complessi ($removeparam=/.../, $replace=...): non supportate. Mai
+                # trattarle come parte dell'indirizzo, o "||sito^$removeparam=x" bloccherebbe il sito intero.
+                continue
         else:
             pat = line
         if len(pat) > 2 and pat[0] == "/" and pat[-1] == "/":
@@ -122,8 +305,8 @@ def convert(lines, cosmetic=True):
         for o in filter(None, opts.lower().split(",")):
             neg = o.startswith("~")
             name = o[1:] if neg else o
-            if name.startswith("domain="):
-                for d in name[7:].split("|"):
+            if name.startswith("domain=") or name.startswith("from="):
+                for d in name.split("=", 1)[1].split("|"):
                     if d.startswith("~"):
                         if _domain_ok(d[1:]):
                             unless_dom.append("*" + d[1:])
@@ -167,7 +350,7 @@ def convert(lines, cosmetic=True):
             if host_anchor and _domain_ok(host) and "." in host:
                 page_allows.append({"trigger": {"url-filter": ".*", "if-domain": ["*" + host]},
                                     "action": {"type": "ignore-previous-rules"}})
-                count += 1
+                count += mine
             continue
         if len(body) < 3 and not host_anchor and not if_dom:
             continue  # troppo generica
@@ -192,7 +375,7 @@ def convert(lines, cosmetic=True):
             trigger["unless-domain"] = sorted(set(unless_dom))
         rule = {"trigger": trigger, "action": {"type": "ignore-previous-rules" if exception else "block"}}
         (allows if exception else important if imp else blocks).append(rule)
-        count += 1
+        count += mine
 
     cos = []
     if cosmetic:
@@ -215,6 +398,8 @@ class AdBlock:
     def __init__(self, settings):
         self.settings = settings
         self.filters = []          # WebKit2.UserContentFilter
+        self.scriptlet_data = ""   # dati per scriptlets.js ("" = nessuno)
+        self._current_ids = []
         self.rule_count = 0
         self.ready = Signal()
         self.status = "In preparazione…"
@@ -225,42 +410,87 @@ class AdBlock:
     def load(self, force_update=False):
         threading.Thread(target=self._prepare, args=(force_update,), daemon=True).start()
 
+    @staticmethod
+    def _fetch(path, url, min_size, force):
+        stale = not path.exists() or time.time() - path.stat().st_mtime > MAX_AGE
+        if not (force or stale):
+            return
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": "LightWeb/1.0"})
+            with urllib.request.urlopen(req, timeout=30) as r:
+                data = r.read()
+            if len(data) > min_size:
+                tmp = path.with_suffix(".tmp")
+                tmp.write_bytes(data)
+                tmp.replace(path)
+        except Exception as e:
+            paths.log(f"Lista {path.name} non scaricata: {e}")
+
     def _prepare(self, force):
         """In background: aggiorna le liste se vecchie e prepara il JSON solo se qualcosa è cambiato."""
-        jobs = []
         cosmetic = bool(self.settings["CosmeticFiltering"])
+
+        def include_text(name):
+            p = FILTERS_DIR / f"ubo-inc-{name}"
+            return p.read_text(encoding="utf-8", errors="replace") if p.exists() else None
+
+        texts = []
         for name, url in LISTS:
             path = FILTERS_DIR / f"{name}.txt"
-            stale = not path.exists() or time.time() - path.stat().st_mtime > MAX_AGE
-            if force or stale:
-                try:
-                    req = urllib.request.Request(url, headers={"User-Agent": "LightWeb/1.0"})
-                    with urllib.request.urlopen(req, timeout=30) as r:
-                        data = r.read()
-                    if len(data) > 1000:
-                        tmp = path.with_suffix(".tmp")
-                        tmp.write_bytes(data)
-                        tmp.replace(path)
-                except Exception as e:
-                    paths.log(f"Lista {name} non scaricata: {e}")
+            self._fetch(path, url, 1000, force)
             if not path.exists():
                 continue
-            text = path.read_text(encoding="utf-8", errors="replace")
-            ident = f"{name}-" + hashlib.sha1((CONVERTER_VERSION + str(cosmetic) + text).encode()).hexdigest()[:16]
-            jobs.append((name, ident, text))
-        GLib.idle_add(self._compile_all, jobs, cosmetic)
+            raw = path.read_text(encoding="utf-8", errors="replace")
+            # Le liste di uBlock sono divise in più file (!#include): si scaricano anche quelli.
+            if url.startswith(UBO_BASE):
+                for inc in dict.fromkeys(includes_of(raw)):
+                    self._fetch(FILTERS_DIR / f"ubo-inc-{inc}", UBO_BASE + inc, 0, force)
+            lines = [ln.strip() for ln in read_list(raw, include_text)]
+            texts.append((name, [ln for ln in lines if ln and ln[0] not in "!["]))
 
-    def _compile_all(self, jobs, cosmetic):
+        # Dati comuni a tutte le liste: $badfilter, eccezioni, scriptlet
+        bad, exceptions, cos_except = set(), [], set()
+        scriptlets, scr_except = {}, {}
+        for _name, lines in texts:
+            for ln in lines:
+                if "badfilter" in ln:
+                    t = badfilter_target(ln)
+                    if t:
+                        bad.add(t)
+        for name, lines in texts:
+            for ln in lines:
+                if ln in bad:
+                    continue
+                if parse_scriptlet(ln, scriptlets, scr_except):
+                    continue
+                if ln.startswith("@@"):
+                    exceptions.append((name, ln))
+                elif "#@#" in ln:
+                    cos_except.add(ln.split("#@#", 1)[1])
+        data = pack_scriptlets(scriptlets, scr_except) if scriptlets else ""
+        shared_key = hashlib.sha1("\n".join(sorted(bad) + [e for _, e in exceptions] + sorted(cos_except)).encode()).hexdigest()
+
+        jobs = []
+        for name, lines in texts:
+            others = [e for n, e in exceptions if n != name]
+            ident = f"{name}-" + hashlib.sha1((CONVERTER_VERSION + str(cosmetic) + shared_key + "\n".join(lines)).encode()).hexdigest()[:16]
+            jobs.append((name, ident, (lines, others, frozenset(cos_except), frozenset(bad))))
+        self._current_ids = [j[1] for j in jobs]
+        GLib.idle_add(self._compile_all, jobs, cosmetic, data)
+
+    def _compile_all(self, jobs, cosmetic, scriptlet_data=""):
         self._pending = list(jobs)
         self._new = []
         self._count = 0
         self._cosmetic = cosmetic
+        self._scriptlet_data = scriptlet_data
         self._next()
         return False
 
     def _next(self):
         if not self._pending:
             self.filters = self._new
+            self.scriptlet_data = self._scriptlet_data
             self.rule_count = self._count
             self.status = f"{self._count:,} regole attive".replace(",", ".")
             self.ready.emit()
@@ -281,7 +511,8 @@ class AdBlock:
         self.status = f"Compilazione di {name}…"
 
         def work():
-            rules, n = convert(text.splitlines(), self._cosmetic)
+            lines, others, cos_except, bad = text
+            rules, n = convert(lines, self._cosmetic, others, cos_except, bad)
             GLib.idle_add(self._save, name, ident, rules, n, True)
         threading.Thread(target=work, daemon=True).start()
 
@@ -337,12 +568,5 @@ class AdBlock:
         self.store.fetch_identifiers(None, done, None)
 
     def _ids(self):
-        # identificatori in uso: ricalcolati dai file delle liste
-        out = []
-        cosmetic = bool(self.settings["CosmeticFiltering"])
-        for name, _ in LISTS:
-            p = FILTERS_DIR / f"{name}.txt"
-            if p.exists():
-                text = p.read_text(encoding="utf-8", errors="replace")
-                out.append(f"{name}-" + hashlib.sha1((CONVERTER_VERSION + str(cosmetic) + text).encode()).hexdigest()[:16])
-        return out
+        # identificatori delle liste compilate in uso (calcolati in _prepare)
+        return list(self._current_ids)

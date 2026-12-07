@@ -144,6 +144,8 @@ public partial class App : Application
         var sb = new System.Text.StringBuilder();
         if (Settings.AdblockEnabled && Filters.IsReady)
         {
+            // Scriptlet prima di tutto: devono agire prima degli script della pagina (es. spot di Netflix)
+            sb.Append(Filters.BuildScriptletScript(Settings.ShieldsDownSites));
             if (Settings.CosmeticFiltering) sb.Append(Filters.BuildCosmeticScript(Settings.ShieldsDownSites));
             if (!Settings.IsShieldDown("youtube.com")) sb.Append(FilterEngine.YouTubeScript);
         }
