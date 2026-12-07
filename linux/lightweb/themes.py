@@ -160,6 +160,10 @@ def css(settings):
     .lw-findbar {{ background: {p.PanelBg}; padding: 4px 8px; border-bottom: 1px solid {p.Line}; }}
     .lw-findbar entry {{ background: {p.FieldBg}; color: {p.TextMain}; border: 1px solid {p.Line}; border-radius: 8px; }}
     .lw-findbar label {{ color: {p.TextDim}; }}
+    .lw-pwbar {{ background: {p.PanelBg}; color: {p.TextMain}; border-bottom: 1px solid {p.Line}; }}
+    .lw-pwbar entry {{ background: {p.FieldBg}; color: {p.TextMain}; border: 1px solid {p.Line}; border-radius: 8px; }}
+    .lw-pwbar button {{ border-radius: 8px; }}
+    .lw-pwbar button.lw-primary {{ background: {a}; color: {on_accent(a)}; font-weight: 600; }}
     .lw-status {{ background: {p.PanelBg}; color: {p.TextDim}; padding: 2px 8px; border-radius: 0 6px 0 0; font-size: 12px; }}
     popover, popover.background, menu, .menu, .context-menu {{ background-color: {p.PanelBg}; color: {p.TextMain}; border: 1px solid {p.Line}; }}
     popover modelbutton, menu menuitem {{ color: {p.TextMain}; padding: 6px 10px; }}

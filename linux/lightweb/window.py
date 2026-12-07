@@ -1,11 +1,15 @@
 """Finestra del browser: schede nella barra del titolo, barra degli strumenti, preferiti, menu ☰, download e scudo."""
+import json
 import os
 import subprocess
 
-from gi.repository import Gdk, Gio, GLib, Gtk, Pango, WebKit2
+import gi
 
-from . import downloads, newtab, paths, themes
-from .icons import host_of, site_key
+gi.require_version("JavaScriptCore", "4.1")
+from gi.repository import Gdk, Gio, GLib, Gtk, JavaScriptCore, Pango, WebKit2  # noqa: E402
+
+from . import downloads, newtab, paths, themes  # noqa: E402
+from .icons import host_of, site_key  # noqa: E402
 
 ASSETS = paths.ASSETS
 
@@ -19,6 +23,8 @@ def _read(name):
 
 COOKIE_JS, YOUTUBE_JS, NIGHT_JS = _read("cookie-reject.js"), _read("youtube.js"), _read("night.js")
 NIGHT_REMOVE_JS = "document.getElementById('__lw_night')?.remove();"
+PASSWORDS_JS = _read("passwords.js")
+PW_WORLD = "lightweb"  # mondo JavaScript separato: la pagina non può parlare con il gestore delle password
 
 
 def is_web(url):
@@ -62,6 +68,8 @@ class BrowserTab:
         self.title = "Nuova scheda"
         self.loading = False
         self.blocked_note = ""
+        self.pw_pending = None    # {"origin","username","password","kind"}: da proporre nella barra delle password
+        self.last_username = {}   # origin -> (nome utente, ms): accessi in due passaggi
 
         s = view.get_settings()
         s.set_enable_developer_extras(True)
@@ -114,6 +122,8 @@ class BrowserTab:
             self.ucm._lw_registered = True
             self.ucm.register_script_message_handler("lw")
             self.ucm.connect("script-message-received::lw", self._on_message)
+            self.ucm.register_script_message_handler_with_reply("lwpw", PW_WORLD)
+            self.ucm.connect("script-message-with-reply-received::lwpw", self._on_pw_message)
         view.connect("load-changed", self._on_load_changed)
         view.connect("notify::title", self._on_title)
         view.connect("notify::uri", lambda *_: win.on_tab_uri(self))
@@ -145,6 +155,63 @@ class BrowserTab:
         for src in js:
             self.ucm.add_script(WebKit2.UserScript.new(src, WebKit2.UserContentInjectedFrames.ALL_FRAMES,
                                                        WebKit2.UserScriptInjectionTime.START, None, None))
+        if s["PasswordAutofill"] or s["PasswordOffer"]:
+            self.ucm.add_script(WebKit2.UserScript.new_for_world(PASSWORDS_JS, WebKit2.UserContentInjectedFrames.ALL_FRAMES,
+                                                                 WebKit2.UserScriptInjectionTime.START, PW_WORLD, None, None))
+
+    # ------------------------------------------------------------------ password
+    def _on_pw_message(self, _ucm, value, reply):
+        """Messaggi dallo script delle password (solo dal suo mondo separato): elenco, compilazione, invio di un modulo."""
+        try:
+            msg = json.loads(value.to_string())
+            out = self._pw_handle(msg)
+        except Exception as e:
+            paths.log(e)
+            out = None
+        reply.return_value(JavaScriptCore.Value.new_from_json(value.get_context(), json.dumps(out)))
+        return True
+
+    def _pw_handle(self, msg):
+        from .passwords import origin_of, site_key as pw_site
+        app, s = self.win.app, self.win.app.settings
+        origin = origin_of(msg.get("origin") or "")
+        if not origin:
+            return None
+        t = msg.get("t")
+        store = app.passwords
+        if t == "list":
+            if not s["PasswordAutofill"] or not store.ensure():
+                return {"on": False}
+            here = pw_site(host_of(origin))
+            return {"on": True, "accounts": [
+                {"id": e["Id"], "username": e["Username"], "site": pw_site(host_of(e["Origin"])),
+                 "related": pw_site(host_of(e["Origin"])) != here} for e in store.matches(origin)[:12]]}
+        if t == "fill":
+            e = store.get(msg.get("id") or "")
+            if not s["PasswordAutofill"] or not e or e not in store.matches(origin):
+                return {"ok": False}  # mai la password di un altro sito
+            store.record_use(e["Id"])
+            return {"ok": True, "username": e["Username"], "password": e["Password"]}
+        if t == "username":
+            self.last_username[origin] = ((msg.get("username") or "")[:256], GLib.get_monotonic_time())
+            return None
+        if t == "submit":
+            if self.private or not s["PasswordOffer"]:
+                return None
+            username = (msg.get("username") or "")[:256]
+            password = msg.get("password") or ""
+            if not username and origin in self.last_username:
+                name, when = self.last_username[origin]
+                if GLib.get_monotonic_time() - when < 10 * 60 * 1_000_000:
+                    username = name
+            kind = store.on_submit(origin, username, password)
+            if kind:
+                self.pw_pending = {"origin": origin, "username": username, "password": password, "kind": kind}
+                self.win.on_tab_password(self)
+            return None
+        if t == "manage":
+            GLib.idle_add(lambda: (app.show_settings("passwords", self.win), False)[1])
+        return None
 
     def apply_filters(self, host=None):
         """Blocco annunci acceso o spento per questa scheda secondo il sito (scudo per sito)."""
@@ -314,6 +381,7 @@ class BrowserWindow(Gtk.ApplicationWindow):
         self.bookmarks_bar.get_style_context().add_class("lw-bookmarks")
         root.pack_start(self.bookmarks_bar, False, False, 0)
         root.pack_start(self._build_findbar(), False, False, 0)
+        root.pack_start(self._build_password_bar(), False, False, 0)
         overlay = Gtk.Overlay()
         self.stack = Gtk.Stack()
         self.stack.set_transition_type(Gtk.StackTransitionType.NONE)
@@ -508,6 +576,84 @@ class BrowserWindow(Gtk.ApplicationWindow):
         self.findbar.add(box)
         return self.findbar
 
+    def _build_password_bar(self):
+        """Barra "Salvare la password?" sopra la pagina, come negli altri browser."""
+        self.pwbar = Gtk.Revealer()
+        self.pwbar.set_transition_type(Gtk.RevealerTransitionType.SLIDE_DOWN)
+        box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        box.get_style_context().add_class("lw-pwbar")
+        for m in ("start", "end"):
+            getattr(box, f"set_margin_{m}")(12)
+        box.set_margin_top(6)
+        box.set_margin_bottom(6)
+        box.pack_start(Gtk.Image.new_from_icon_name("dialog-password-symbolic", Gtk.IconSize.LARGE_TOOLBAR), False, False, 0)
+        self.pw_label = Gtk.Label(xalign=0)
+        self.pw_label.set_ellipsize(Pango.EllipsizeMode.END)
+        box.pack_start(self.pw_label, False, False, 0)
+        self.pw_user = Gtk.Entry(placeholder_text="Nome utente")
+        self.pw_user.set_width_chars(22)
+        self.pw_pass = Gtk.Entry(visibility=False)
+        self.pw_pass.set_width_chars(16)
+        self.pw_pass.set_icon_from_icon_name(Gtk.EntryIconPosition.SECONDARY, "view-reveal-symbolic")
+        self.pw_pass.set_icon_tooltip_text(Gtk.EntryIconPosition.SECONDARY, "Mostra o nascondi la password")
+        self.pw_pass.connect("icon-press", lambda e, *_: e.set_visibility(not e.get_visibility()))
+        box.pack_start(self.pw_user, False, False, 0)
+        box.pack_start(self.pw_pass, False, False, 0)
+        close = Gtk.Button.new_from_icon_name("window-close-symbolic", Gtk.IconSize.MENU)
+        close.set_relief(Gtk.ReliefStyle.NONE)
+        close.set_tooltip_text("Non ora")
+        close.connect("clicked", lambda *_: self._pw_answer("later"))
+        box.pack_end(close, False, False, 0)
+        never = Gtk.Button(label="Mai per questo sito")
+        never.connect("clicked", lambda *_: self._pw_answer("never"))
+        box.pack_end(never, False, False, 0)
+        self.pw_save = Gtk.Button(label="Salva")
+        self.pw_save.get_style_context().add_class("lw-primary")
+        self.pw_save.connect("clicked", lambda *_: self._pw_answer("save"))
+        box.pack_end(self.pw_save, False, False, 0)
+        self.pw_never_btn = never
+        self.pwbar.add(box)
+        return self.pwbar
+
+    def on_tab_password(self, tab):
+        if tab is self.active:
+            self.update_password_bar()
+
+    def update_password_bar(self):
+        p = self.active.pw_pending if self.active else None
+        if not p:
+            self.pwbar.set_reveal_child(False)
+            return
+        site = GLib.markup_escape_text(site_key(host_of(p["origin"])))
+        upd = p["kind"] == "update"
+        self.pw_label.set_markup(f"Aggiornare la password per <b>{site}</b>?" if upd else f"Salvare la password per <b>{site}</b>?")
+        self.pw_user.set_text(p["username"])
+        self.pw_user.set_sensitive(not upd)
+        self.pw_pass.set_text(p["password"])
+        self.pw_pass.set_visibility(False)
+        self.pw_save.set_label("Aggiorna" if upd else "Salva")
+        self.pw_never_btn.set_visible(not upd)
+        self.pwbar.show_all()
+        self.pw_never_btn.set_visible(not upd)
+        self.pwbar.set_reveal_child(True)
+
+    def _pw_answer(self, answer):
+        tab = self.active
+        p = tab.pw_pending if tab else None
+        if not p:
+            return
+        tab.pw_pending = None
+        store = self.app.passwords
+        if answer == "save":
+            password = self.pw_pass.get_text()
+            if password:
+                store.add(p["origin"], self.pw_user.get_text().strip() if p["kind"] == "save" else p["username"], password)
+                self.show_status("Password salvata nel portachiavi" if store.available else "Portachiavi non disponibile: password non salvata")
+                GLib.timeout_add_seconds(3, lambda: (self.show_status(""), False)[1])
+        elif answer == "never":
+            store.set_never(p["origin"])
+        self.update_password_bar()
+
     def _build_downloads_popover(self):
         pop = Gtk.Popover()
         v = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
@@ -579,6 +725,7 @@ class BrowserWindow(Gtk.ApplicationWindow):
         add("downloads-folder", lambda _: self.open_downloads_folder())
         add("bookmark-toggle", lambda _: self.toggle_bookmark())
         add("reopen-tab", lambda _: self.reopen_closed())
+        add("passwords", lambda _: self.app.show_settings("passwords", self))
 
     def _prepare_menu(self):
         """Il menu si ricostruisce a ogni apertura: dentro ci sono gli ultimi download e siti visitati."""
@@ -638,6 +785,8 @@ class BrowserWindow(Gtk.ApplicationWindow):
             hi2.append("Riapri la scheda chiusa", "win.reopen-tab")
         hi.append_section(None, hi2)
         top.append_submenu("Cronologia", hi)
+
+        top.append("Password", "win.passwords")
 
         m.append_section(None, top)
         last = Gio.Menu()
@@ -701,6 +850,7 @@ class BrowserWindow(Gtk.ApplicationWindow):
             ctx = t.button.get_style_context()
             (ctx.add_class if t is tab else ctx.remove_class)("active")
         self.stack.set_visible_child(tab.view)
+        self.update_password_bar()
         if tab.pending_url:
             url, tab.pending_url = tab.pending_url, None
             tab.apply_filters(host_of(url))

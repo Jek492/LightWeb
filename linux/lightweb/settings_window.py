@@ -22,7 +22,7 @@ def _hex(rgba):
 class SettingsWindow(Gtk.Window):
     SECTIONS = [("general", "Generale"), ("appearance", "Aspetto"), ("search", "Motore di ricerca"),
                 ("shields", "Protezione"), ("downloads", "Download"), ("bookmarks", "Preferiti"),
-                ("history", "Cronologia"), ("sync", "Sincronizzazione"), ("privacy", "Privacy e dati"),
+                ("history", "Cronologia"), ("passwords", "Password"), ("sync", "Sincronizzazione"), ("privacy", "Privacy e dati"),
                 ("about", "Informazioni")]
 
     def __init__(self, app):
@@ -60,6 +60,8 @@ class SettingsWindow(Gtk.Window):
         self.stack.connect("notify::visible-child-name", self._on_section)
         self.app.sync.status_changed.connect(self._refresh_sync)
         self.connect("destroy", lambda *_: self.app.sync.status_changed.disconnect(self._refresh_sync))
+        self.app.passwords.changed.connect(self._on_passwords_changed)
+        self.connect("destroy", lambda *_: self.app.passwords.changed.disconnect(self._on_passwords_changed))
         self.show_all()
 
     def show_section(self, key):
@@ -68,7 +70,7 @@ class SettingsWindow(Gtk.Window):
     def _on_section(self, *_):
         name = self.stack.get_visible_child_name()
         refresh = {"bookmarks": self._refresh_bookmarks, "history": self._refresh_history, "sync": self._refresh_sync,
-                   "shields": self._refresh_shields}.get(name)
+                   "shields": self._refresh_shields, "passwords": self._refresh_passwords}.get(name)
         if refresh:
             refresh()
 
@@ -607,6 +609,338 @@ class SettingsWindow(Gtk.Window):
             self.app.history.clear()
             self._refresh_history()
 
+    # ------------------------------------------------------------------ Password
+    def _confirm(self, text, secondary=None, yes="Sì"):
+        d = Gtk.MessageDialog(transient_for=self, modal=True, message_type=Gtk.MessageType.QUESTION,
+                              buttons=Gtk.ButtonsType.NONE, text=text, secondary_text=secondary)
+        d.add_buttons("Annulla", Gtk.ResponseType.CANCEL, yes, Gtk.ResponseType.YES)
+        r = d.run()
+        d.destroy()
+        return r == Gtk.ResponseType.YES
+
+    def _info(self, text, secondary=None, error=False):
+        d = Gtk.MessageDialog(transient_for=self, modal=True, buttons=Gtk.ButtonsType.OK, text=text, secondary_text=secondary,
+                              message_type=Gtk.MessageType.ERROR if error else Gtk.MessageType.INFO)
+        d.run()
+        d.destroy()
+
+    def _icon_btn(self, icon, tip, cb):
+        b = Gtk.Button.new_from_icon_name(icon, Gtk.IconSize.BUTTON)
+        b.set_tooltip_text(tip)
+        b.set_relief(Gtk.ReliefStyle.NONE)
+        b.connect("clicked", lambda *_: cb())
+        return b
+
+    def _build_passwords(self, p):
+        self.pw_filter = None   # None, "reused", "weak", "leaked"
+        self.pw_shown = set()   # password rese visibili nell'elenco
+
+        c = self.card(p)
+        self.switch(c, "Proponi di salvare le password", "Dopo un accesso compare la barra \"Salvare la password?\". "
+                    "Mai nelle finestre e nelle schede private.", "PasswordOffer")
+        self.sep(c)
+        self.switch(c, "Compila i moduli di accesso", "Toccando il campo del nome utente o della password compaiono gli "
+                    "account salvati per quel sito; nei moduli di registrazione LightWeb propone una password sicura.",
+                    "PasswordAutofill")
+        self.sep(c)
+        self.pw_keyring = Gtk.Label(xalign=0)
+        self.pw_keyring.get_style_context().add_class("lw-row-desc")
+        self.pw_keyring.set_line_wrap(True)
+        self.pw_keyring.set_max_width_chars(90)
+        self.pw_keyring.set_margin_top(10)
+        self.pw_keyring.set_margin_bottom(10)
+        c.pack_start(self.pw_keyring, False, False, 0)
+
+        c2 = self.card(p)
+        self.row(c2, "Importa password", "Da un file CSV di Brave, Chrome, Edge, Opera, Firefox, Bitwarden e altri. "
+                 "In Brave: Impostazioni → Compilazione automatica e password → Gestore password → Impostazioni → "
+                 "Esporta password (oppure apri brave://password-manager/settings).",
+                 self.button("Importa da CSV…", self._pw_import, primary=True))
+        self.sep(c2)
+        self.row(c2, "Esporta password", "In un file CSV (lo stesso formato di Chrome e Brave). Attenzione: nel file le "
+                 "password sono leggibili da chiunque lo apra.", self.button("Esporta…", self._pw_export))
+
+        c3 = self.card(p)
+        c3.pack_start(self.text("Controllo delle password"), False, False, 10)
+        self.pw_check_label = Gtk.Label(xalign=0)
+        self.pw_check_label.get_style_context().add_class("lw-row-desc")
+        self.pw_check_label.set_line_wrap(True)
+        c3.pack_start(self.pw_check_label, False, False, 0)
+        fb = Gtk.Box(spacing=8)
+        fb.set_margin_top(8)
+        fb.set_margin_bottom(12)
+        self.pw_filter_btns = {}
+        for key, label in ((None, "Tutte"), ("reused", "Riutilizzate"), ("weak", "Deboli"), ("leaked", "Violate")):
+            b = Gtk.ToggleButton(label=label)
+            b.connect("toggled", self._on_pw_filter, key)
+            self.pw_filter_btns[key] = b
+            fb.pack_start(b, False, False, 0)
+        self.pw_leak_btn = self.button("Cerca tra le password violate", self._pw_check_leaks)
+        self.pw_leak_btn.set_tooltip_text("Usa Have I Been Pwned: parte solo un pezzo dell'impronta di ogni password, "
+                                          "mai la password; il confronto avviene su questo PC.")
+        fb.pack_end(self.pw_leak_btn, False, False, 0)
+        c3.pack_start(fb, False, False, 0)
+
+        c4 = self.card(p)
+        top = Gtk.Box(spacing=10)
+        top.set_margin_top(12)
+        self.pw_search = Gtk.SearchEntry(placeholder_text="Cerca per sito o nome utente")
+        self.pw_search.connect("search-changed", lambda *_: self._refresh_passwords())
+        top.pack_start(self.pw_search, True, True, 0)
+        top.pack_end(self.button("+ Aggiungi…", lambda: self._pw_edit(None)), False, False, 0)
+        c4.pack_start(top, False, False, 0)
+        self.pw_list = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        self.pw_list.set_margin_top(6)
+        self.pw_list.set_margin_bottom(12)
+        c4.pack_start(self.pw_list, False, False, 0)
+
+        c5 = self.card(p)
+        c5.pack_start(self.text("Siti per cui non salvare mai", "Aggiunti con \"Mai per questo sito\"."), False, False, 10)
+        self.pw_never_list = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+        self.pw_never_list.set_margin_bottom(10)
+        c5.pack_start(self.pw_never_list, False, False, 0)
+
+    def _on_passwords_changed(self):
+        if self.stack.get_visible_child_name() == "passwords":
+            self._refresh_passwords()
+
+    def _on_pw_filter(self, btn, key):
+        if self._loading:
+            return
+        if btn.get_active():
+            self.pw_filter = key
+        elif self.pw_filter == key:
+            self.pw_filter = None
+        self._refresh_passwords()
+
+    def _refresh_passwords(self):
+        store = self.app.passwords
+        ok = store.ensure()
+        from .passwords import host_of, site_key
+        if ok:
+            self.pw_keyring.set_text(f"{len(store.entries)} password salvate nel portachiavi del sistema, cifrate con la "
+                                     "password di accesso al PC. Non vengono sincronizzate con gli altri PC.")
+        else:
+            self.pw_keyring.set_text("Il portachiavi del sistema non è disponibile, quindi le password non si possono salvare. "
+                                     "Installa e avvia GNOME Keyring (sudo apt install gnome-keyring) e riapri LightWeb. "
+                                     f"Dettagli: {store.error}")
+        reused, weak, leaked = store.reused_ids(), store.weak_ids(), store.leaked & {e["Id"] for e in store.entries}
+        parts = [f"{len(reused)} riutilizzate su più siti", f"{len(weak)} deboli"]
+        if store.leak_checked:
+            parts.append(f"{len(leaked)} trovate tra quelle violate (controllo delle {time.strftime('%H:%M', time.localtime(store.leak_checked))})")
+        self.pw_check_label.set_text(" · ".join(parts) + "." if store.entries else "Nessuna password salvata.")
+        self._loading = True
+        for key, b in self.pw_filter_btns.items():
+            b.set_active(key == self.pw_filter)
+        self._loading = False
+
+        for ch in self.pw_list.get_children():
+            self.pw_list.remove(ch)
+        q = self.pw_search.get_text().strip().lower()
+        only = {"reused": reused, "weak": weak, "leaked": leaked}.get(self.pw_filter)
+        rows = sorted(store.entries, key=lambda e: (site_key(host_of(e["Origin"])), e["Username"].lower()))
+        n = 0
+        for e in rows:
+            site = site_key(host_of(e["Origin"]))
+            if only is not None and e["Id"] not in only:
+                continue
+            if q and q not in site and q not in e["Username"].lower() and q not in (e.get("Url") or "").lower():
+                continue
+            self.pw_list.pack_start(self._pw_row(e, site, e["Id"] in reused, e["Id"] in weak, e["Id"] in leaked), False, False, 0)
+            n += 1
+            if n >= 500:
+                break
+        if n == 0:
+            l = Gtk.Label(label=("Nessuna password trovata" if (q or only is not None) else "Nessuna password salvata"), xalign=0)
+            l.get_style_context().add_class("lw-row-desc")
+            self.pw_list.pack_start(l, False, False, 8)
+        self.pw_list.show_all()
+
+        for ch in self.pw_never_list.get_children():
+            self.pw_never_list.remove(ch)
+        if not store.never:
+            l = Gtk.Label(label="Nessuno", xalign=0)
+            l.get_style_context().add_class("lw-row-desc")
+            self.pw_never_list.pack_start(l, False, False, 4)
+        for site in store.never:
+            r = Gtk.Box(spacing=10)
+            r.pack_start(Gtk.Label(label=site, xalign=0), True, True, 0)
+            r.pack_end(self.button("Rimuovi", lambda s_=site: store.set_never(s_, False)), False, False, 0)
+            self.pw_never_list.pack_start(r, False, False, 2)
+        self.pw_never_list.show_all()
+
+    def _pw_row(self, e, site, reused, weak, leaked):
+        r = Gtk.Box(spacing=10)
+        r.set_margin_top(4)
+        r.set_margin_bottom(4)
+        pb = self.app.icons.small(site)
+        img = Gtk.Image.new_from_pixbuf(pb) if pb else Gtk.Image.new_from_icon_name("dialog-password-symbolic", Gtk.IconSize.MENU)
+        img.set_size_request(20, -1)
+        r.pack_start(img, False, False, 0)
+        warn = [w for w, on in (("violata", leaked), ("riutilizzata", reused), ("debole", weak)) if on]
+        shown = e["Id"] in self.pw_shown
+        desc = (e["Username"] or "(senza nome utente)") + "  ·  " + (e["Password"] if shown else "••••••••")
+        if warn:
+            desc += "  ·  ⚠ " + ", ".join(warn)
+        col = self.text(site, desc)
+        if shown:
+            col.get_children()[1].set_selectable(True)
+        r.pack_start(col, True, True, 0)
+        r.pack_end(self._icon_btn("user-trash-symbolic", "Elimina", lambda: self._pw_delete(e)), False, False, 0)
+        r.pack_end(self._icon_btn("document-edit-symbolic", "Modifica", lambda: self._pw_edit(e)), False, False, 0)
+        r.pack_end(self._icon_btn("edit-copy-symbolic", "Copia la password", lambda: self._pw_copy(e["Password"], True)), False, False, 0)
+        r.pack_end(self._icon_btn("avatar-default-symbolic", "Copia il nome utente", lambda: self._pw_copy(e["Username"])), False, False, 0)
+        r.pack_end(self._icon_btn("view-conceal-symbolic" if shown else "view-reveal-symbolic",
+                                  "Nascondi la password" if shown else "Mostra la password", lambda: self._pw_toggle(e["Id"])), False, False, 0)
+        r.pack_end(self._icon_btn("web-browser-symbolic", "Apri il sito", lambda: self.app.open_url(e.get("Url") or e["Origin"])), False, False, 0)
+        return r
+
+    def _pw_toggle(self, eid):
+        self.pw_shown ^= {eid}
+        self._refresh_passwords()
+
+    def _pw_copy(self, text, secret=False):
+        cb = Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD)
+        cb.set_text(text, -1)
+        if secret:
+            # Dopo un minuto la password esce dagli appunti (se nel frattempo non hai copiato altro)
+            def clear():
+                if cb.wait_for_text() == text:
+                    cb.set_text("", -1)
+                return False
+            GLib.timeout_add_seconds(60, clear)
+
+    def _pw_delete(self, e):
+        from .passwords import host_of, site_key
+        if self._confirm(f"Eliminare la password di {e['Username'] or 'questo account'} per {site_key(host_of(e['Origin']))}?",
+                         yes="Elimina"):
+            self.pw_shown.discard(e["Id"])
+            self.app.passwords.delete(e["Id"])
+
+    def _pw_edit(self, e):
+        from .passwords import generate, is_weak, origin_of
+        store = self.app.passwords
+        if not store.ensure():
+            self._info("Portachiavi non disponibile", store.error, error=True)
+            return
+        dlg = Gtk.Dialog(title="Modifica password" if e else "Aggiungi password", transient_for=self, modal=True)
+        dlg.get_style_context().add_class("lw-settings")
+        dlg.add_buttons("Annulla", Gtk.ResponseType.CANCEL, "Salva", Gtk.ResponseType.OK)
+        dlg.set_default_response(Gtk.ResponseType.OK)
+        box = dlg.get_content_area()
+        for m in ("top", "bottom", "start", "end"):
+            getattr(box, f"set_margin_{m}")(18)
+        grid = Gtk.Grid(column_spacing=14, row_spacing=10)
+        url = Gtk.Entry(text=(e.get("Url") or e["Origin"]) if e else "", placeholder_text="https://esempio.it")
+        url.set_width_chars(40)
+        user = Gtk.Entry(text=e["Username"] if e else "")
+        pw = Gtk.Entry(text=e["Password"] if e else "", visibility=False)
+        pw.set_icon_from_icon_name(Gtk.EntryIconPosition.SECONDARY, "view-reveal-symbolic")
+        pw.connect("icon-press", lambda w, *_: w.set_visibility(not w.get_visibility()))
+        gen = self.button("Genera", lambda: (pw.set_text(generate()), pw.set_visibility(True)))
+        pwrow = Gtk.Box(spacing=6)
+        pwrow.pack_start(pw, True, True, 0)
+        pwrow.pack_start(gen, False, False, 0)
+        note = Gtk.Entry(text=e.get("Note", "") if e else "")
+        for w in (url, user, pw, note):
+            w.set_activates_default(True)
+        hint = Gtk.Label(xalign=0)
+        hint.get_style_context().add_class("lw-row-desc")
+        pw.connect("changed", lambda w: hint.set_text("Password debole: meglio almeno 12 caratteri misti, oppure \"Genera\"."
+                                                      if w.get_text() and is_weak(w.get_text()) else ""))
+        for i, (lab, w) in enumerate((("Sito", url), ("Nome utente", user), ("Password", pwrow), ("Nota", note))):
+            grid.attach(Gtk.Label(label=lab, xalign=0), 0, i, 1, 1)
+            grid.attach(w, 1, i, 1, 1)
+        box.pack_start(grid, False, False, 0)
+        box.pack_start(hint, False, False, 8)
+        dlg.show_all()
+        while dlg.run() == Gtk.ResponseType.OK:
+            u = url.get_text().strip()
+            if u and "://" not in u:
+                u = "https://" + u
+            if not origin_of(u):
+                self._info("Indirizzo del sito non valido", "Scrivi per esempio https://esempio.it", error=True)
+                continue
+            if not pw.get_text():
+                self._info("La password è vuota", error=True)
+                continue
+            if e:
+                store.update(e["Id"], u, user.get_text().strip(), pw.get_text(), note.get_text().strip())
+            else:
+                store.add(u, user.get_text().strip(), pw.get_text(), note.get_text().strip())
+            break
+        dlg.destroy()
+
+    def _pw_import(self):
+        dlg = Gtk.FileChooserNative.new("Importa password da CSV", self, Gtk.FileChooserAction.OPEN, "_Importa", "_Annulla")
+        f = Gtk.FileFilter()
+        f.set_name("File CSV")
+        f.add_pattern("*.csv")
+        f.add_pattern("*.CSV")
+        dlg.add_filter(f)
+        dlg.set_current_folder(GLib.get_user_special_dir(GLib.UserDirectory.DIRECTORY_DOWNLOAD) or os.path.expanduser("~"))
+        if dlg.run() != Gtk.ResponseType.ACCEPT:
+            return
+        path = dlg.get_filename()
+        try:
+            added, updated, same, skipped = self.app.passwords.import_csv(path)
+        except Exception as ex:
+            self._info("Importazione non riuscita", str(ex), error=True)
+            return
+        lines = [f"Nuove: {added}", f"Aggiornate (password cambiata): {updated}"]
+        if same:
+            lines.append(f"Già presenti: {same}")
+        if skipped:
+            lines.append(f"Scartate (app, voci senza sito o senza password): {skipped}")
+        self._refresh_passwords()
+        self._info("Password importate", "\n".join(lines))
+        if self._confirm("Eliminare il file CSV?", f"{path}\n\nContiene le password in chiaro: dopo l'importazione conviene "
+                         "cancellarlo (va nel cestino).", yes="Sposta nel cestino"):
+            try:
+                from gi.repository import Gio
+                Gio.File.new_for_path(path).trash(None)
+            except Exception as ex:
+                self._info("Non sono riuscito a spostarlo nel cestino", str(ex), error=True)
+
+    def _pw_export(self):
+        store = self.app.passwords
+        if not store.ensure() or not store.entries:
+            self._info("Nessuna password da esportare" if store.available else "Portachiavi non disponibile")
+            return
+        if not self._confirm("Esportare le password?", "Il file conterrà tutte le password in chiaro: chiunque lo apra potrà "
+                             "leggerle. Tienilo al sicuro e cancellalo quando non serve più.", yes="Esporta"):
+            return
+        dlg = Gtk.FileChooserNative.new("Esporta password", self, Gtk.FileChooserAction.SAVE, "_Salva", "_Annulla")
+        dlg.set_do_overwrite_confirmation(True)
+        dlg.set_current_name("Password LightWeb.csv")
+        if dlg.run() != Gtk.ResponseType.ACCEPT:
+            return
+        try:
+            n = store.export_csv(dlg.get_filename())
+            self._info("Password esportate", f"{n} password in {dlg.get_filename()}")
+        except Exception as ex:
+            self._info("Esportazione non riuscita", str(ex), error=True)
+
+    def _pw_check_leaks(self):
+        store = self.app.passwords
+        if not store.ensure() or not store.entries:
+            return
+        self.pw_leak_btn.set_sensitive(False)
+        self.pw_leak_btn.set_label("Controllo in corso…")
+
+        def done(found, error):
+            self.pw_leak_btn.set_sensitive(True)
+            self.pw_leak_btn.set_label("Cerca tra le password violate")
+            if error:
+                self._info("Controllo non riuscito", f"Serve la connessione a Internet. Dettagli: {error}", error=True)
+                return
+            if found:
+                self.pw_filter = "leaked"
+            self._refresh_passwords()
+            if not found:
+                self._info("Nessuna password violata", "Nessuna delle tue password compare tra quelle finite in rete.")
+        store.check_leaks(done)
+
     # ------------------------------------------------------------------ Sincronizzazione
     def _build_sync(self, p):
         c = self.card(p)
@@ -715,9 +1049,10 @@ class SettingsWindow(Gtk.Window):
         self.chk_cookies = Gtk.CheckButton(label="Cookie e dati dei siti (verrai disconnesso dai siti)")
         self.chk_cache = Gtk.CheckButton(label="Immagini e file nella cache")
         self.chk_downloads = Gtk.CheckButton(label="Elenco dei download (i file restano)")
+        self.chk_passwords = Gtk.CheckButton(label="Password salvate")
         for w in (self.chk_history, self.chk_cache):
             w.set_active(True)
-        for w in (self.chk_history, self.chk_cookies, self.chk_cache, self.chk_downloads):
+        for w in (self.chk_history, self.chk_cookies, self.chk_cache, self.chk_downloads, self.chk_passwords):
             c.pack_start(w, False, False, 2)
         self.clear_status = Gtk.Label(xalign=0)
         self.clear_status.get_style_context().add_class("lw-row-desc")
@@ -729,6 +1064,11 @@ class SettingsWindow(Gtk.Window):
         c.pack_start(self.clear_status, False, False, 0)
 
     def _clear_data(self):
+        if self.chk_passwords.get_active():
+            if not self._confirm("Eliminare tutte le password salvate?", "Non si possono recuperare, a meno di averle esportate."):
+                return
+            self.app.passwords.clear()
+            self.chk_passwords.set_active(False)
         if self.chk_history.get_active():
             self.app.history.clear()
         if self.chk_downloads.get_active():

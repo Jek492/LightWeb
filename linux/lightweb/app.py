@@ -34,6 +34,8 @@ class LightWebApp(Gtk.Application):
         self.bookmarks = Bookmarks()
         self.downloads = Downloads()
         self.icons = Icons()
+        from .passwords import PasswordStore
+        self.passwords = PasswordStore()  # il portachiavi si apre solo quando serve
         self.settings_changed = Signal()
         self.quicklinks_changed = Signal()
         self.newtab = NewTab(self)

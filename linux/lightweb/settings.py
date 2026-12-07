@@ -43,6 +43,9 @@ DEFAULTS = {
     "StrictTracking": True,
     "AutoRejectCookies": True,
     "ShieldsDownSites": [],
+    # Password (restano di questo PC, nel portachiavi del sistema)
+    "PasswordOffer": True,      # proponi di salvare dopo un accesso
+    "PasswordAutofill": True,   # mostra gli account salvati nei moduli di accesso
     # Sincronizzazione (restano di questo PC)
     "SyncFolder": "",
     "DeviceId": "",

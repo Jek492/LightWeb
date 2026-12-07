@@ -54,13 +54,14 @@ Version: $VERSION
 Section: web
 Priority: optional
 Architecture: all
-Depends: python3 (>= 3.10), python3-gi, python3-gi-cairo, gir1.2-gtk-3.0, gir1.2-webkit2-4.1
-Recommends: gstreamer1.0-plugins-good, gstreamer1.0-libav
+Depends: python3 (>= 3.10), python3-gi, python3-gi-cairo, gir1.2-gtk-3.0, gir1.2-webkit2-4.1, gir1.2-secret-1
+Recommends: gstreamer1.0-plugins-good, gstreamer1.0-libav, gnome-keyring | kwalletmanager
 Installed-Size: $SIZE
 Maintainer: LightWeb <lightweb@localhost>
 Description: Browser leggero basato su WebKitGTK
  LightWeb per Linux: schede, blocco annunci (EasyList), rifiuto automatico dei
- cookie, temi e sincronizzazione di preferiti, impostazioni e cronologia con
+ cookie, gestore delle password, temi e sincronizzazione di preferiti,
+ impostazioni e cronologia con
  LightWeb per Windows tramite una cartella condivisa.
 EOF
 

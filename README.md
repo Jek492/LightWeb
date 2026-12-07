@@ -25,16 +25,25 @@ L'eseguibile pesa circa 4 MB.
 
 ## Linux (Mint, Ubuntu, Debian)
 Versione separata in `linux/`: Python + GTK3 + WebKitGTK, con gli stessi temi, scudo, rifiuto dei cookie e menu ☰.
+
+**Password** (Impostazioni → Password, anche dal menu ☰):
+- custodite nel portachiavi del sistema (GNOME Keyring o KWallet, tramite libsecret), cifrate con la password di accesso al PC; nessun file in chiaro
+- dopo un accesso compare la barra *Salvare la password?* (o *Aggiornare…* se è cambiata), con *Mai per questo sito*; anche negli accessi in due passaggi (prima il nome utente, poi la password)
+- toccando il campo del nome utente o della password compare il menu con gli account del sito; nei moduli di registrazione propone una **password sicura**
+- gestore: ricerca, mostra/copia (la password esce dagli appunti dopo un minuto), modifica, elimina, aggiungi a mano con generatore
+- **import da CSV** di Brave, Chrome, Edge, Opera, Firefox, Bitwarden… (in Brave: `brave://password-manager/settings` → *Esporta password*) ed **export** in CSV
+- **controllo delle password**: riutilizzate, deboli e violate (Have I Been Pwned: parte solo un pezzo dell'impronta SHA-1, mai la password)
+- lo script che compila i moduli gira in un mondo JavaScript separato: la pagina non può chiedergli le password, che arrivano solo dopo un clic. Le password non si sincronizzano con gli altri PC
 Si sincronizza con LightWeb per Windows (preferiti, scorciatoie, impostazioni, temi, cronologia; **non** le password) tramite una cartella condivisa (Syncthing, Nextcloud, Dropbox…): Impostazioni → Sincronizzazione, stessa cartella su tutti i PC.
 
 **Installare il pacchetto:** scarica `lightweb_<versione>_all.deb` dalle [Releases](https://github.com/Jek492/LightWeb/releases) (quelle `linux-v…`) e poi
 ```sh
-sudo apt install ./lightweb_1.0.0_all.deb
+sudo apt install ./lightweb_1.1.0_all.deb
 ```
 
 **Lavorare dai sorgenti:**
 ```sh
-sudo apt install python3-gi python3-gi-cairo gir1.2-gtk-3.0 gir1.2-webkit2-4.1 gstreamer1.0-plugins-good gstreamer1.0-libav
+sudo apt install python3-gi python3-gi-cairo gir1.2-gtk-3.0 gir1.2-webkit2-4.1 gir1.2-secret-1 gstreamer1.0-plugins-good gstreamer1.0-libav
 cd linux
 python3 -m lightweb                         # avvia dai sorgenti
 LIGHTWEB_DATA=/tmp/lw-prova python3 -m lightweb   # con un profilo di prova separato
