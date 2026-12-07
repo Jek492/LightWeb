@@ -1,0 +1,262 @@
+﻿using System.IO;
+using System.Windows;
+using LightWeb.AdBlock;
+using LightWeb.Data;
+using LightWeb.Downloads;
+using Microsoft.Web.WebView2.Core;
+
+namespace LightWeb;
+
+public partial class App : Application
+{
+    public static AppSettings Settings { get; private set; } = new();
+    public static FilterEngine Filters { get; } = new();
+    public static HistoryStore History { get; private set; } = null!;
+    public static BookmarkStore Bookmarks { get; private set; } = null!;
+    public static DownloadManager Downloads { get; } = new();
+
+    /// <summary>Le impostazioni sono cambiate (da qualsiasi finestra): le finestre del browser si aggiornano.</summary>
+    public static event Action? SettingsChanged;
+
+    static Task<CoreWebView2Environment>? _envTask;
+    static SettingsWindow? _settingsWindow;
+
+    /// <summary>Un solo ambiente WebView2 per tutta l'app: tutte le finestre condividono lo stesso processo browser.</summary>
+    public static Task<CoreWebView2Environment> GetEnvironmentAsync()
+    {
+        if (_envTask == null)
+        {
+            // Le pagine nascono già del colore del tema (niente lampo bianco quando si crea una scheda).
+            var c = Themes.PageLoadingColor;
+            Environment.SetEnvironmentVariable("WEBVIEW2_DEFAULT_BACKGROUND_COLOR", $"FF{c.R:X2}{c.G:X2}{c.B:X2}");
+        }
+        return _envTask ??= CoreWebView2Environment.CreateAsync(null, Path.Combine(AppSettings.Dir, "Profile"),
+            new CoreWebView2EnvironmentOptions
+            {
+                // Le schede in background non si fermano: video, musica e timer continuano anche quando
+                // la scheda non è quella visibile.
+                AdditionalBrowserArguments = "--disable-background-media-suspend --disable-renderer-backgrounding " +
+                                             "--disable-background-timer-throttling --disable-backgrounding-occluded-windows " +
+                                             // le schede inattive stanno sotto quella attiva: non vanno considerate "coperte"
+                                             "--disable-features=CalculateNativeWinOcclusion,IntensiveWakeUpThrottling," +
+                                             // i video senza audio non vanno in pausa quando la scheda è in background
+                                             "BackgroundVideoPauseOptimization,BackgroundVideoTrackOptimization",
+            });
+    }
+
+    protected override void OnStartup(StartupEventArgs e)
+    {
+        base.OnStartup(e);
+        DispatcherUnhandledException += (_, args) =>
+        {
+            Log(args.Exception);
+            args.Handled = true; // un errore non deve chiudere il browser
+        };
+
+        Directory.CreateDirectory(AppSettings.Dir);
+        Settings = AppSettings.Load();
+        History = new HistoryStore(Path.Combine(AppSettings.Dir, "history.db"));
+        Bookmarks = BookmarkStore.Load();
+        Downloads.Load();
+        Themes.Apply(Settings.Theme, Settings.Accent);
+        _appliedTheme = ThemeKey;
+        AppIcon.Apply(Settings.Accent);
+        NewTabPage.EnsureFiles();
+        _contentScriptKey = ContentScriptKey;
+
+        Filters.Updated += () =>
+        {
+            InvalidateContentScript(); // nuove regole: nuovo script cosmetico
+            // Dopo aver letto le liste dell'ad-block restano in memoria solo le regole: si restituisce il resto a Windows.
+            Current.Dispatcher.BeginInvoke(TrimMemory, System.Windows.Threading.DispatcherPriority.ApplicationIdle);
+        };
+        _ = Filters.LoadAsync(forceUpdate: false);
+
+        var urls = e.Args.Where(a => !a.StartsWith('-')).ToList();
+        if (urls.Count == 0 && Settings.Startup == StartupMode.Restore && Settings.LastSession.Count > 0)
+            urls = Settings.LastSession.ToList();
+        new MainWindow(isPrivate: false, urls).Show();
+
+        Updater.Start();
+        SyncService.Start();
+    }
+
+    protected override void OnExit(ExitEventArgs e)
+    {
+        Updater.ApplyOnExit();
+        base.OnExit(e);
+    }
+
+    public static void NotifySettingsChanged()
+    {
+        Settings.Save();
+        var theme = ThemeKey;
+        if (theme != _appliedTheme)
+        {
+            _appliedTheme = theme;
+            Themes.Apply(Settings.Theme, Settings.Accent);
+            NewTabPage.EnsureFiles(); // la pagina Nuova scheda nasce già con i colori del tema
+            AppIcon.Apply(Settings.Accent); // icona dell'app del colore d'accento
+        }
+        // Lo script delle pagine (centinaia di KB) si rigenera e si reinstalla nelle schede
+        // solo se è cambiato qualcosa che lo riguarda, non per un tema o la barra dei preferiti.
+        var scriptKey = ContentScriptKey;
+        if (scriptKey != _contentScriptKey)
+        {
+            _contentScriptKey = scriptKey;
+            InvalidateContentScript();
+        }
+        SettingsChanged?.Invoke();
+    }
+
+    static string _contentScriptKey = "";
+
+    static string ContentScriptKey =>
+        $"{Settings.AdblockEnabled}|{Settings.CosmeticFiltering}|{Settings.AutoRejectCookies}|{Settings.NightMode}|" +
+        string.Join(",", Settings.ShieldsDownSites.Order(StringComparer.OrdinalIgnoreCase));
+
+    static string _appliedTheme = "";
+    // Un tema personalizzato modificato (stesso id, sfondo nuovo) va riapplicato.
+    static string ThemeKey => Settings.Theme + "/" + Settings.Accent + "/" + Settings.CustomThemes.FirstOrDefault(c => c.Id == Settings.Theme)?.Background;
+
+    // ================================================================== Script delle pagine
+
+    static string? _contentScript;
+    static int _contentScriptVersion;
+
+    /// <summary>Cambia quando lo script delle pagine va rigenerato (regole, protezione, modalità notturna).</summary>
+    public static int ContentScriptVersion => _contentScriptVersion;
+
+    public static void InvalidateContentScript()
+    {
+        _contentScript = null;
+        Interlocked.Increment(ref _contentScriptVersion);
+    }
+
+    /// <summary>
+    /// Script eseguito alla nascita di ogni pagina: filtri cosmetici, blocco degli spot di YouTube
+    /// e modalità notturna, secondo le impostazioni.
+    /// </summary>
+    public static string ContentScript => _contentScript ??= BuildContentScript();
+
+    static string BuildContentScript()
+    {
+        var sb = new System.Text.StringBuilder();
+        if (Settings.AdblockEnabled && Filters.IsReady)
+        {
+            if (Settings.CosmeticFiltering) sb.Append(Filters.BuildCosmeticScript(Settings.ShieldsDownSites));
+            if (!Settings.IsShieldDown("youtube.com")) sb.Append(FilterEngine.YouTubeScript);
+        }
+        if (Settings.AutoRejectCookies) sb.Append(CookieReject.BuildScript(Settings.ShieldsDownSites));
+        if (Settings.NightMode) sb.Append(NightMode.Script);
+        sb.Append(LinkScript);
+        sb.Append(KeepPlayingScript);
+        return sb.ToString();
+    }
+
+    /// <summary>
+    /// Le schede in background restano vive:
+    /// - la pagina risulta sempre "visibile" (alcuni siti mettono in pausa i video quando la scheda è nascosta);
+    /// - se un video senza audio (o silenziato) viene fermato mentre la scheda è in background senza che
+    ///   l'utente abbia fatto nulla, riparte da solo. LightWeb comunica alla pagina se la scheda è in background
+    ///   con __lwSetBg(true/false); la pagina lo passa ai riquadri incorporati (iframe).
+    /// </summary>
+    const string KeepPlayingScript = """
+        (()=>{try{
+        const d=document,def=(k,v)=>Object.defineProperty(d,k,{get:()=>v,configurable:true});
+        def('hidden',false);def('webkitHidden',false);def('visibilityState','visible');def('webkitVisibilityState','visible');
+        const stop=e=>e.stopImmediatePropagation();
+        d.addEventListener('visibilitychange',stop,true);d.addEventListener('webkitvisibilitychange',stop,true);
+        window.addEventListener('visibilitychange',stop,true);
+        let bg=false,input=0;
+        const kids=v=>{for(let i=0;i<frames.length;i++){try{frames[i].postMessage({__lwbg:v},'*');}catch(e){}}};
+        const set=v=>{bg=!!v;kids(bg);if(!bg)return;for(const el of d.querySelectorAll('video'))resume(el);};
+        if(window===window.top)Object.defineProperty(window,'__lwSetBg',{value:set,configurable:true});
+        addEventListener('message',e=>{const m=e.data;if(!m||typeof m!=='object')return;
+          if('__lwbg' in m&&e.source===parent&&window!==window.top)set(m.__lwbg);
+          else if(m.__lwq&&e.source)try{e.source.postMessage({__lwbg:bg},'*');}catch(x){}},true);
+        if(window!==window.top)try{parent.postMessage({__lwq:1},'*');}catch(e){}
+        for(const t of['pointerdown','keydown','touchstart'])addEventListener(t,()=>{input=Date.now();},true);
+        const tries=new WeakMap();
+        const silent=v=>v.muted||v.volume===0||(v.mozHasAudio===false)||(v.webkitAudioDecodedByteCount===0&&v.currentTime>1);
+        function resume(v){if(!(v instanceof HTMLVideoElement)||!bg||!v.paused||v.ended||!v.__lwWasPlaying||!silent(v))return;
+          if(Date.now()-input<2000)return;const n=(tries.get(v)||0)+1;tries.set(v,n);if(n>30)return;
+          setTimeout(()=>{if(bg&&v.paused&&!v.ended)v.play().catch(()=>{});},100);}
+        d.addEventListener('playing',e=>{if(e.target instanceof HTMLVideoElement)e.target.__lwWasPlaying=true;},true);
+        d.addEventListener('pause',e=>{const v=e.target;if(!(v instanceof HTMLVideoElement))return;
+          if(!bg&&Date.now()-input<2000)v.__lwWasPlaying=false;resume(v);},true);
+        }catch(e){}})();
+        """;
+
+    /// <summary>
+    /// Clic con la rotellina o Ctrl+clic su un link: invece di aprire e mostrare una nuova scheda,
+    /// la pagina chiede a LightWeb di aprirla in background.
+    /// </summary>
+    const string LinkScript = """
+        (()=>{if(window!==window.top||!window.chrome||!chrome.webview)return;
+        const link=e=>{for(const n of e.composedPath()){if(n.tagName==='A'&&n.href)return /^https?:/i.test(n.href)?n.href:null;}return null;};
+        const bg=(e,u)=>{e.preventDefault();e.stopImmediatePropagation();chrome.webview.postMessage({lw:'openbg',url:u});};
+        addEventListener('auxclick',e=>{if(e.button!==1)return;const u=link(e);if(u)bg(e,u);},true);
+        addEventListener('click',e=>{if(e.button!==0||!(e.ctrlKey||e.metaKey))return;const u=link(e);if(u)bg(e,u);},true);
+        })();
+        """;
+
+    public static void OpenWindow(bool isPrivate, string? url = null) =>
+        new MainWindow(isPrivate, url == null ? null : new[] { url }).Show();
+
+    static IEnumerable<MainWindow> BrowserWindows => Current.Windows.OfType<MainWindow>();
+
+    /// <summary>Apre un indirizzo in una nuova scheda della finestra normale più recente.</summary>
+    public static void OpenUrl(string url)
+    {
+        var w = BrowserWindows.FirstOrDefault(x => x.IsActive && !x.IsPrivate)
+                ?? BrowserWindows.LastOrDefault(x => !x.IsPrivate);
+        if (w == null) { OpenWindow(false, url); return; }
+        _ = w.OpenInNewTab(url);
+        w.Activate();
+    }
+
+    public static CoreWebView2Profile? GetProfile() =>
+        BrowserWindows.Where(w => !w.IsPrivate).Select(w => w.AnyCore?.Profile).FirstOrDefault(p => p != null);
+
+    public static void ShowSettings(string section, Window? owner)
+    {
+        if (_settingsWindow == null)
+        {
+            _settingsWindow = new SettingsWindow();
+            if (owner != null) { _settingsWindow.Owner = owner; _settingsWindow.WindowStartupLocation = WindowStartupLocation.CenterOwner; }
+            _settingsWindow.Closed += (_, _) => _settingsWindow = null;
+            _settingsWindow.Show();
+        }
+        if (_settingsWindow.WindowState == WindowState.Minimized) _settingsWindow.WindowState = WindowState.Normal;
+        _settingsWindow.ShowSection(section);
+        _settingsWindow.Activate();
+    }
+
+    [System.Runtime.InteropServices.DllImport("kernel32.dll")]
+    static extern bool SetProcessWorkingSetSize(IntPtr process, nint min, nint max);
+
+    /// <summary>Compatta la memoria di .NET e restituisce a Windows le pagine non usate.</summary>
+    public static void TrimMemory()
+    {
+        try
+        {
+            System.Runtime.GCSettings.LargeObjectHeapCompactionMode = System.Runtime.GCLargeObjectHeapCompactionMode.CompactOnce;
+            GC.Collect(2, GCCollectionMode.Forced, blocking: true, compacting: true);
+            GC.WaitForPendingFinalizers();
+            SetProcessWorkingSetSize(System.Diagnostics.Process.GetCurrentProcess().Handle, -1, -1);
+        }
+        catch { }
+    }
+
+    /// <summary>Se tutte le finestre sono ridotte a icona, LightWeb non è in uso: si libera la memoria.</summary>
+    public static void TrimMemoryIfIdle()
+    {
+        if (BrowserWindows.All(w => w.WindowState == WindowState.Minimized)) TrimMemory();
+    }
+
+    public static void Log(Exception ex)
+    {
+        try { File.AppendAllText(Path.Combine(AppSettings.Dir, "error.log"), $"[{DateTime.Now}] {ex}\n\n"); } catch { }
+    }
+}

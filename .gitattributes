@@ -1,0 +1,8 @@
+* text=auto
+# Script e sorgenti Linux sempre con fine riga LF (sh e python3 su Linux)
+*.sh text eol=lf
+*.py text eol=lf
+linux/lightweb/data/*.js text eol=lf
+linux/lightweb/data/*.html text eol=lf
+*.png binary
+*.ico binary

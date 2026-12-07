@@ -1,0 +1,13 @@
+# Windows (.NET)
+bin/
+obj/
+publish/
+Releases/
+*.user
+.vs/
+
+# Linux
+linux/build/
+linux/dist/
+__pycache__/
+*.pyc
