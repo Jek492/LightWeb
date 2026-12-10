@@ -20,6 +20,13 @@ public sealed class AppSettings
     public string HomePage { get; set; } = "https://www.google.com";
     public StartupMode Startup { get; set; } = StartupMode.HomePage;
     public List<string> LastSession { get; set; } = new();
+    /// <summary>Siti che possono aprire popup e finestre senza un clic (gli altri popup vengono bloccati).</summary>
+    public List<string> PopupsAllowed { get; set; } = new();
+
+    /// <summary>Gruppi delle schede di LastSession.</summary>
+    public List<SavedTabGroup> LastSessionGroups { get; set; } = new();
+    /// <summary>Schede fissate: si riaprono a ogni avvio.</summary>
+    public List<string> PinnedTabs { get; set; } = new();
     public bool ShowBookmarksBar { get; set; } = true;
     /// <summary>Dopo quanti minuti in background una scheda va a riposo (0 = mai).</summary>
     public int SleepTabsAfterMinutes { get; set; } = 0;
@@ -56,11 +63,12 @@ public sealed class AppSettings
     public bool AutoRejectCookies { get; set; } = true;
     public HashSet<string> ShieldsDownSites { get; set; } = new(StringComparer.OrdinalIgnoreCase);
 
-    // --- Sincronizzazione (queste tre restano di questo PC: non vengono sincronizzate)
-    /// <summary>Cartella condivisa (Google Drive, Syncthing, Dropbox…). Vuota = sincronizzazione spenta.</summary>
-    public string SyncFolder { get; set; } = "";
-    public string DeviceId { get; set; } = Guid.NewGuid().ToString("N")[..12];
-    public string DeviceName { get; set; } = Environment.MachineName;
+    // --- Estensioni
+    public List<LightWeb.Data.InstalledExtension> Extensions { get; set; } = new();
+
+    // --- Password
+    /// <summary>Dopo un accesso propone di salvare la password.</summary>
+    public bool OfferToSavePasswords { get; set; } = true;
 
     public static string SiteKey(string host) =>
         host.StartsWith("www.", StringComparison.OrdinalIgnoreCase) ? host[4..] : host;
@@ -75,6 +83,22 @@ public sealed class AppSettings
 
     public string SearchUrlFor(string query) =>
         SearchEngines.Template(this).Replace("%s", Uri.EscapeDataString(query));
+
+    /// <summary>Scorciatoie di ricerca: "yt gatti" nella barra degli indirizzi cerca "gatti" su YouTube.</summary>
+    public List<SearchKeyword> SearchKeywords { get; set; } = SearchKeyword.Defaults();
+
+    /// <summary>"yt gatti" → (YouTube, "gatti", indirizzo della ricerca). Null se la prima parola non è una scorciatoia.</summary>
+    public (SearchKeyword Keyword, string Query, string Url)? MatchKeyword(string input)
+    {
+        input = input.TrimStart();
+        int sp = input.IndexOf(' ');
+        if (sp <= 0) return null;
+        var word = input[..sp];
+        var query = input[(sp + 1)..].Trim();
+        if (query.Length == 0) return null;
+        var k = SearchKeywords.FirstOrDefault(x => string.Equals(x.Keyword, word, StringComparison.OrdinalIgnoreCase) && x.Url.Contains("%s"));
+        return k == null ? null : (k, query, k.Url.Replace("%s", Uri.EscapeDataString(query)));
+    }
 
     public static AppSettings Load()
     {
@@ -125,6 +149,26 @@ public sealed class CustomTheme
 }
 
 public sealed record SearchEngine(string Id, string Name, string Url);
+
+public sealed class SearchKeyword
+{
+    public string Keyword { get; set; } = "";
+    public string Name { get; set; } = "";
+    /// <summary>Indirizzo della ricerca con %s al posto delle parole cercate.</summary>
+    public string Url { get; set; } = "";
+
+    public static List<SearchKeyword> Defaults() => new()
+    {
+        new() { Keyword = "yt", Name = "YouTube", Url = "https://www.youtube.com/results?search_query=%s" },
+        new() { Keyword = "w", Name = "Wikipedia", Url = "https://it.wikipedia.org/w/index.php?search=%s" },
+        new() { Keyword = "m", Name = "Google Maps", Url = "https://www.google.com/maps/search/%s" },
+        new() { Keyword = "a", Name = "Amazon", Url = "https://www.amazon.it/s?k=%s" },
+        new() { Keyword = "t", Name = "Google Traduttore", Url = "https://translate.google.com/?sl=auto&tl=it&text=%s" },
+        new() { Keyword = "gh", Name = "GitHub", Url = "https://github.com/search?q=%s" },
+        new() { Keyword = "r", Name = "Reddit", Url = "https://www.reddit.com/search/?q=%s" },
+        new() { Keyword = "g", Name = "Google", Url = "https://www.google.com/search?q=%s" },
+    };
+}
 
 public static class SearchEngines
 {

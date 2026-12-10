@@ -24,13 +24,10 @@ public partial class SettingsWindow : Window
         if (AppIcon.Current != null) Icon = AppIcon.Current;
         LoadValues();
         Nav.SelectedIndex = 0;
+        RefreshDefaultBrowser();
+        InitPasswords();
         App.Filters.Updated += OnFiltersUpdated;
-        SyncService.StatusChanged += OnSyncStatus;
-        Closed += (_, _) =>
-        {
-            App.Filters.Updated -= OnFiltersUpdated;
-            SyncService.StatusChanged -= OnSyncStatus;
-        };
+        Closed += (_, _) => App.Filters.Updated -= OnFiltersUpdated;
     }
 
     [DllImport("dwmapi.dll")]
@@ -47,7 +44,7 @@ public partial class SettingsWindow : Window
     // ================================================================== Navigazione tra le sezioni
 
     IEnumerable<FrameworkElement> Sections => new FrameworkElement[]
-        { SecGeneral, SecAppearance, SecSearch, SecShields, SecDownloads, SecBookmarks, SecHistory, SecImport, SecSync, SecPrivacy, SecAbout };
+        { SecGeneral, SecAppearance, SecSearch, SecShields, SecDownloads, SecBookmarks, SecExtensions, SecPasswords, SecHistory, SecImport, SecPrivacy, SecAbout };
 
     public void ShowSection(string tag)
     {
@@ -62,12 +59,15 @@ public partial class SettingsWindow : Window
         ContentScroll.ScrollToTop();
         switch (tag)
         {
+            case "general": RefreshDefaultBrowser(); break;
+            case "search": RefreshKeywords(); break;
             case "shields": RefreshRuleCount(); RefreshShieldsDown(); break;
             case "downloads": DownloadDirText.Text = S.DownloadDir; break;
             case "bookmarks": RefreshBookmarks(); break;
             case "history": RefreshHistory(); break;
+            case "passwords": _pwEditing = null; RefreshPasswords(); break;
+            case "extensions": RefreshExtensions(); break;
             case "import": RefreshProfiles(); break;
-            case "sync": RefreshSync(); break;
             case "about": RefreshAbout(); break;
         }
     }
@@ -108,78 +108,83 @@ public partial class SettingsWindow : Window
 
     static void Save() => App.NotifySettingsChanged();
 
-    // ================================================================== Sincronizzazione
+    // ================================================================== Scorciatoie di ricerca
 
-    void OnSyncStatus() => Dispatcher.BeginInvoke(RefreshSync);
-
-    void RefreshSync()
+    void RefreshKeywords()
     {
-        bool on = S.SyncFolder.Length > 0;
-        SyncFolderText.Text = on ? S.SyncFolder : "Nessuna: la sincronizzazione è spenta.";
-        SyncOffButton.Visibility = SyncNowButton.Visibility = on ? Visibility.Visible : Visibility.Collapsed;
-        if (!DeviceNameBox.IsKeyboardFocused) DeviceNameBox.Text = S.DeviceName;
+        KeywordsPanel.Children.Clear();
+        foreach (var k in S.SearchKeywords.ToList()) KeywordsPanel.Children.Add(KeywordRow(k));
+    }
 
-        SyncDevicesPanel.Children.Clear();
-        if (!on) { SyncStatusText.Text = "Spenta."; return; }
-        if (!SyncService.Enabled) { SyncStatusText.Text = "La cartella non esiste più (disco scollegato o servizio di sincronizzazione chiuso?)."; return; }
-        SyncStatusText.Text = SyncService.LastError.Length > 0
-            ? "Errore: " + SyncService.LastError
-            : SyncService.LastSync is { } t ? $"Ultima sincronizzazione alle {t:HH:mm:ss}." : "Sincronizzazione in corso…";
-        foreach (var d in SyncService.Devices)
+    FrameworkElement KeywordRow(SearchKeyword k)
+    {
+        var g = new Grid { Margin = new Thickness(0, 0, 0, 6) };
+        foreach (var w in new[] { new GridLength(70), new GridLength(150), new GridLength(1, GridUnitType.Star), new GridLength(36) })
+            g.ColumnDefinitions.Add(new ColumnDefinition { Width = w });
+        TextBox Box(string text, int col, int max)
         {
-            var when = d.IsThis ? "questo PC" : d.Updated.Date == DateTime.Today ? $"aggiornato alle {d.Updated:HH:mm}" : $"aggiornato il {d.Updated:dd/MM HH:mm}";
-            var row = new TextBlock { Margin = new Thickness(0, 2, 0, 0), FontSize = 13 };
-            row.SetResourceReference(TextBlock.ForegroundProperty, d.IsThis ? "TextMain" : "TextDim");
-            row.Inlines.Add(new System.Windows.Documents.Run(d.Platform == "linux" ? "🐧  " : "🖥  "));
-            row.Inlines.Add(new System.Windows.Documents.Run(d.Name) { FontWeight = FontWeights.SemiBold });
-            row.Inlines.Add(new System.Windows.Documents.Run($"  ·  {(d.Platform == "linux" ? "Linux" : "Windows")}  ·  {when}"));
-            SyncDevicesPanel.Children.Add(row);
+            var b = new TextBox { Text = text, Style = (Style)FindResource("Field"), MaxLength = max, Margin = new Thickness(col == 0 ? 0 : 8, 0, 0, 0) };
+            Grid.SetColumn(b, col);
+            g.Children.Add(b);
+            return b;
         }
-    }
-
-    void SyncPick_Click(object sender, RoutedEventArgs e)
-    {
-        var dlg = new Microsoft.Win32.OpenFolderDialog
+        var key = Box(k.Keyword, 0, 12);
+        var name = Box(k.Name, 1, 40);
+        var url = Box(k.Url, 2, 500);
+        void Commit()
         {
-            Title = "Scegli la cartella condivisa (es. dentro Google Drive o Syncthing)",
-            InitialDirectory = Directory.Exists(S.SyncFolder) ? S.SyncFolder : Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
-        };
-        if (dlg.ShowDialog(this) != true) return;
-        S.SyncFolder = dlg.FolderName;
-        Save();
-        SyncService.Restart();
-        RefreshSync();
+            k.Keyword = key.Text.Trim().Replace(" ", "");
+            k.Name = name.Text.Trim().Length > 0 ? name.Text.Trim() : k.Keyword;
+            k.Url = url.Text.Trim();
+            url.ToolTip = k.Url.Contains("%s") ? null : "Manca %s: la scorciatoia non funziona finché non lo aggiungi";
+            url.BorderBrush = k.Url.Contains("%s") || k.Url.Length == 0 ? (Brush)FindResource("Line") : Brushes.IndianRed;
+            Save();
+        }
+        key.LostKeyboardFocus += (_, _) => Commit();
+        name.LostKeyboardFocus += (_, _) => Commit();
+        url.LostKeyboardFocus += (_, _) => Commit();
+        var del = new Button { Content = "", FontFamily = (FontFamily)FindResource("Icons"), Style = (Style)FindResource("FlatButton"), Margin = new Thickness(6, 0, 0, 0), ToolTip = "Elimina", Padding = new Thickness(6) };
+        del.Click += (_, _) => { S.SearchKeywords.Remove(k); Save(); RefreshKeywords(); };
+        Grid.SetColumn(del, 3);
+        g.Children.Add(del);
+        return g;
     }
 
-    void SyncOff_Click(object sender, RoutedEventArgs e)
+    void KeywordAdd_Click(object sender, RoutedEventArgs e)
     {
-        if (MessageBox.Show(this, "Spegnere la sincronizzazione su questo PC?\nI dati restano qui; gli altri PC non riceveranno più le modifiche fatte da questo.",
-                "LightWeb", MessageBoxButton.YesNo, MessageBoxImage.Question) != MessageBoxResult.Yes) return;
-        SyncService.RemoveThisDevice(S.SyncFolder);
-        S.SyncFolder = "";
-        Save();
-        SyncService.Restart();
-        RefreshSync();
+        var k = new SearchKeyword { Url = "https://" };
+        S.SearchKeywords.Add(k);
+        RefreshKeywords();
+        if (KeywordsPanel.Children[^1] is Grid g && g.Children[0] is TextBox box) box.Focus();
     }
 
-    void SyncNow_Click(object sender, RoutedEventArgs e)
+    void KeywordReset_Click(object sender, RoutedEventArgs e)
     {
-        SyncStatusText.Text = "Sincronizzazione in corso…";
-        _ = SyncService.SyncNow();
-    }
-
-    void DeviceName_LostFocus(object sender, KeyboardFocusChangedEventArgs e)
-    {
-        var v = DeviceNameBox.Text.Trim();
-        if (v.Length == 0) v = Environment.MachineName;
-        DeviceNameBox.Text = v;
-        if (v == S.DeviceName) return;
-        S.DeviceName = v;
+        S.SearchKeywords = SearchKeyword.Defaults();
         Save();
-        _ = SyncService.SyncNow();
+        RefreshKeywords();
     }
 
     // ================================================================== Generale
+
+    void RefreshDefaultBrowser()
+    {
+        bool isDefault = DefaultBrowser.IsDefault;
+        DefaultBrowserText.Text = isDefault
+            ? "LightWeb è il tuo browser predefinito: i link delle altre app si aprono qui."
+            : "I link di posta, chat e documenti si aprono in un altro browser. Windows ti farà scegliere LightWeb per i link (HTTP e HTTPS) e i file .html.";
+        DefaultBrowserButton.Visibility = isDefault ? Visibility.Collapsed : Visibility.Visible;
+    }
+
+    void DefaultBrowser_Click(object sender, RoutedEventArgs e)
+    {
+        DefaultBrowser.MakeDefault();
+        // Quando si torna qui da Impostazioni di Windows, lo stato si aggiorna
+        Activated -= OnBackFromWindows;
+        Activated += OnBackFromWindows;
+    }
+
+    void OnBackFromWindows(object? sender, EventArgs e) => RefreshDefaultBrowser();
 
     void HomePage_LostFocus(object sender, KeyboardFocusChangedEventArgs e)
     {

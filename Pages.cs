@@ -54,9 +54,6 @@ public static class NewTabPage
 
     static NewTabPage() => SiteIcons.Updated += () => Changed?.Invoke();
 
-    /// <summary>Scorciatoie cambiate da fuori (sincronizzazione con un altro PC).</summary>
-    public static void NotifyChanged() => Changed?.Invoke();
-
     public static bool Is(string? url) => url != null && url.StartsWith(Origin, StringComparison.OrdinalIgnoreCase);
 
     public static void EnsureFiles()

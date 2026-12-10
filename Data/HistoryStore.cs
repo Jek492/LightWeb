@@ -124,105 +124,8 @@ public sealed class HistoryStore
         return list;
     }
 
-    // ================================================================== Sincronizzazione
-
-    /// <summary>Riga grezza per la sincronizzazione: ora dell'ultima visita in millisecondi UTC.</summary>
-    public sealed record SyncRow(string Url, string Title, long Visits, long LastMs);
-
-    /// <summary>Le pagine visitate più di recente (per il file di sincronizzazione di questo PC).</summary>
-    public List<SyncRow> ExportRecent(int limit)
-    {
-        var list = new List<SyncRow>();
-        if (!_ok) return list;
-        try
-        {
-            using var c = Open();
-            using var cmd = c.CreateCommand();
-            cmd.CommandText = "SELECT url, title, visits, last_visit FROM history ORDER BY last_visit DESC LIMIT $l";
-            cmd.Parameters.AddWithValue("$l", limit);
-            using var r = cmd.ExecuteReader();
-            while (r.Read()) list.Add(new SyncRow(r.GetString(0), r.GetString(1), r.GetInt64(2), r.GetInt64(3)));
-        }
-        catch (Exception ex) { App.Log(ex); }
-        return list;
-    }
-
-    /// <summary>Unisce la cronologia di un altro PC: per ogni pagina vince la visita più recente.</summary>
-    public void MergeRemote(IEnumerable<SyncRow> rows)
-    {
-        if (!_ok) return;
-        try
-        {
-            lock (_lock)
-            {
-                using var c = Open();
-                using var tx = c.BeginTransaction();
-                using var cmd = c.CreateCommand();
-                cmd.Transaction = tx;
-                cmd.CommandText = """
-                    INSERT INTO history(url, title, visits, last_visit) VALUES($u, $t, $v, $n)
-                    ON CONFLICT(url) DO UPDATE SET visits = MAX(visits, $v),
-                        title = CASE WHEN $n > last_visit AND $t <> '' THEN $t ELSE title END,
-                        last_visit = MAX(last_visit, $n);
-                    """;
-                var pu = cmd.Parameters.Add("$u", SqliteType.Text);
-                var pt = cmd.Parameters.Add("$t", SqliteType.Text);
-                var pv = cmd.Parameters.Add("$v", SqliteType.Integer);
-                var pn = cmd.Parameters.Add("$n", SqliteType.Integer);
-                foreach (var e in rows)
-                {
-                    pu.Value = e.Url; pt.Value = e.Title ?? ""; pv.Value = Math.Max(1, e.Visits); pn.Value = e.LastMs;
-                    cmd.ExecuteNonQuery();
-                }
-                tx.Commit();
-            }
-        }
-        catch (Exception ex) { App.Log(ex); }
-    }
-
-    /// <summary>Cancellazione fatta su un altro PC: si toglie la pagina se non è stata rivisitata dopo.</summary>
-    public void DeleteIfOlder(string url, long ms)
-    {
-        if (!_ok) return;
-        try
-        {
-            lock (_lock)
-            {
-                using var c = Open();
-                using var cmd = c.CreateCommand();
-                cmd.CommandText = "DELETE FROM history WHERE url = $u AND last_visit <= $n";
-                cmd.Parameters.AddWithValue("$u", url);
-                cmd.Parameters.AddWithValue("$n", ms);
-                cmd.ExecuteNonQuery();
-            }
-        }
-        catch { }
-    }
-
-    /// <summary>"Cancella cronologia" fatto su un altro PC: via tutto ciò che è più vecchio di quel momento.</summary>
-    public void ClearOlder(long ms)
-    {
-        if (!_ok) return;
-        try
-        {
-            lock (_lock)
-            {
-                using var c = Open();
-                using var cmd = c.CreateCommand();
-                cmd.CommandText = "DELETE FROM history WHERE last_visit <= $n";
-                cmd.Parameters.AddWithValue("$n", ms);
-                cmd.ExecuteNonQuery();
-            }
-        }
-        catch { }
-    }
-
-    /// <summary>Chiamato a ogni cancellazione fatta qui, perché venga ripetuta sugli altri PC.</summary>
-    public event Action<string?>? Deleted;
-
     public void Delete(string url)
     {
-        Deleted?.Invoke(url);
         if (!_ok) return;
         try
         {
@@ -240,7 +143,6 @@ public sealed class HistoryStore
 
     public void Clear()
     {
-        Deleted?.Invoke(null);
         if (!_ok) return;
         try { lock (_lock) Exec("DELETE FROM history; VACUUM;"); } catch { }
     }

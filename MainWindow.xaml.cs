@@ -23,13 +23,11 @@ public partial class MainWindow : Window
 {
     readonly ObservableCollection<BrowserTab> _tabs = new();
     readonly ObservableCollection<Suggestion> _suggestions = new();
-    readonly Stack<string> _closedTabs = new();
     readonly List<string> _startUrls;
     BrowserTab? _active;
     CoreWebView2Environment? _env;
     WindowState _stateBeforeFullscreen;
     bool _fullscreen, _addressDirty;
-    const double ResizeEdge = 6; // uguale a ResizeBorderThickness in MainWindow.xaml
     int _suggestVersion;
 
     public bool IsPrivate { get; }
@@ -57,20 +55,33 @@ public partial class MainWindow : Window
     /// <summary>Scheda spostata da un'altra finestra: la nuova finestra parte con questa.</summary>
     BrowserTab? _adopt;
 
-    public MainWindow(bool isPrivate, IEnumerable<string>? startUrls = null, BrowserTab? adopt = null)
+    /// <summary>Schede fissate da riaprire all'avvio (solo nella prima finestra).</summary>
+    readonly List<string> _startPinned;
+
+    public MainWindow(bool isPrivate, IEnumerable<string>? startUrls = null, BrowserTab? adopt = null,
+                      IEnumerable<string>? pinnedUrls = null, IEnumerable<SavedTabGroup>? groups = null)
     {
         IsPrivate = isPrivate;
         _adopt = adopt;
+        _startGroups = groups?.ToList() ?? new();
         _startUrls = startUrls?.ToList() ?? new();
+        _startPinned = isPrivate ? new() : pinnedUrls?.ToList() ?? new();
         InitializeComponent();
         if (AppIcon.Current != null) Icon = AppIcon.Current; // icona del colore d'accento
 
         TabStrip.ItemsSource = _tabs;
         SuggestList.ItemsSource = _suggestions;
         DownloadsList.ItemsSource = App.Downloads.Items;
-        _tabs.CollectionChanged += (_, _) => RecomputeTabWidth();
+        _tabs.CollectionChanged += (_, e) => OnTabsChanged(e);
         InitTabDrag();
+        InitSplit();
         StateChanged += (_, _) => { ApplyWindowState(); ApplyMemoryLevel(); };
+        SizeChanged += (_, _) => FitContent();
+        DpiChanged += (_, _) => FitContent();
+        LocationChanged += (_, _) => { FitContent(); HidePasswordMenu(); }; // passando su uno schermo con un'altra scala
+        // I popup WPF stanno sopra a tutte le finestre: quelli delle password si nascondono passando ad altre app
+        Deactivated += (_, _) => { HidePasswordMenu(); HideTabPreview(); if (_pwPrompt != null) _pwPrompt.IsOpen = false; };
+        Activated += (_, _) => { if (_pwPrompt != null) _pwPrompt.IsOpen = true; };
 
         // Ogni minuto: sospende e mette a riposo le schede in background.
         var memoryTimer = new System.Windows.Threading.DispatcherTimer { Interval = TimeSpan.FromMinutes(1) };
@@ -151,6 +162,10 @@ public partial class MainWindow : Window
         // Si carica solo la prima scheda: le altre partono quando vengono aperte.
         for (int i = 0; i < urls.Count; i++)
             await NewTab(ToUrl(urls[i]), activate: i == 0, lazy: true);
+        RestoreGroups(_startGroups);
+        // Le schede fissate, a sinistra: si caricano anche loro solo quando vengono aperte.
+        for (int i = 0; i < _startPinned.Count; i++)
+            await NewTab(ToUrl(_startPinned[i]), activate: false, index: i, lazy: true, pinned: true);
     }
 
     // ================================================================== Memoria
@@ -213,24 +228,66 @@ public partial class MainWindow : Window
     {
         _closing = true;
         if (IsPrivate) return;
+        RememberClosedWindow();
         // Ricorda le schede aperte per "Riprendi da dove avevi lasciato" (non quelle in incognito).
-        var urls = _tabs.Where(t => !t.IsPrivate).Select(CurrentUrl).Where(u => u.Length > 0).ToList();
-        if (urls.Count > 0) { Settings.LastSession = urls; Settings.Save(); }
+        // Le schede fissate si ricordano a parte: si riaprono sempre.
+        var (urls, groups) = SessionWithGroups();
+        if (urls.Count > 0 || _tabs.Any(t => t.IsPinned))
+        {
+            Settings.LastSession = urls;
+            Settings.LastSessionGroups = groups;
+        }
+        SavePinnedTabs(closing: this);
+        Settings.Save();
     }
 
     void ApplyWindowState()
     {
-        // Con la barra del titolo personalizzata la finestra ingrandita sborda: si compensa col margine.
-        RootBorder.Margin = WindowState == WindowState.Maximized && !_fullscreen
-            ? SystemParameters.WindowResizeBorderThickness
-            : new Thickness(0);
-        // La pagina web (WebView2) è una finestra nativa e "si prende" il mouse: senza questo bordo
-        // non si potrebbe ridimensionare la finestra dai lati, dal basso e dagli angoli.
-        bool free = WindowState == WindowState.Normal && !_fullscreen;
-        WebHost.Margin = free ? new Thickness(ResizeEdge, 0, ResizeEdge, ResizeEdge) : new Thickness(0);
+        // Il margine si calcola sulla finestra vera, dopo che ha preso la nuova misura.
+        Dispatcher.BeginInvoke(FitContent, System.Windows.Threading.DispatcherPriority.Loaded);
         MaxRestoreBtn.Content = WindowState == WindowState.Maximized ? "" : "";
         MaxRestoreBtn.ToolTip = WindowState == WindowState.Maximized ? "Ripristina" : "Ingrandisci";
     }
+
+    /// <summary>
+    /// I bordi sinistro, destro e inferiore sono quelli di Windows (NonClientFrameEdges in MainWindow.xaml): sono
+    /// invisibili e servono a ridimensionare la finestra anche sopra la pagina web. Il contenuto WPF però occupa
+    /// tutto il rettangolo della finestra, bordi compresi (e da ingrandita la finestra sborda dallo schermo):
+    /// il margine lo riporta dentro la parte visibile, che è quella che DWM disegna.
+    /// </summary>
+    void FitContent()
+    {
+        var hwnd = new WindowInteropHelper(this).Handle;
+        if (hwnd == IntPtr.Zero) return;
+
+        // DWM dà sempre pixel fisici, GetWindowRect invece pixel "scalati" se la finestra sta su uno schermo con
+        // un'altra scala: per confrontarli si leggono entrambi in pixel fisici.
+        NativeRect wr, vis;
+        uint dpi = 96;
+        var old = SetThreadDpiAwarenessContext(new IntPtr(-4)); // PER_MONITOR_AWARE_V2
+        try
+        {
+            if (!GetWindowRect(hwnd, out wr)) return;
+            if (DwmGetWindowAttribute(hwnd, 9 /* DWMWA_EXTENDED_FRAME_BOUNDS */, out vis, Marshal.SizeOf<NativeRect>()) != 0) return;
+            if (GetDpiForMonitor(MonitorFromWindow(hwnd, 2 /* NEAREST */), 0 /* EFFECTIVE */, out var dx, out _) == 0) dpi = dx;
+        }
+        finally { if (old != IntPtr.Zero) SetThreadDpiAwarenessContext(old); }
+
+        // Pixel fisici -> unità WPF, con la scala dello schermo su cui si trova la finestra
+        double s = dpi / 96.0;
+        var m = new Thickness(
+            Math.Max(0, vis.Left - wr.Left) / s, Math.Max(0, vis.Top - wr.Top) / s,
+            Math.Max(0, wr.Right - vis.Right) / s, Math.Max(0, wr.Bottom - vis.Bottom) / s);
+        if (RootBorder.Margin != m) RootBorder.Margin = m;
+    }
+
+    [StructLayout(LayoutKind.Sequential)] struct NativeRect { public int Left, Top, Right, Bottom; }
+
+    [DllImport("user32.dll")] static extern bool GetWindowRect(IntPtr hwnd, out NativeRect rect);
+    [DllImport("dwmapi.dll")] static extern int DwmGetWindowAttribute(IntPtr hwnd, int attr, out NativeRect value, int size);
+    [DllImport("user32.dll")] static extern IntPtr SetThreadDpiAwarenessContext(IntPtr context);
+    [DllImport("user32.dll")] static extern IntPtr MonitorFromWindow(IntPtr hwnd, uint flags);
+    [DllImport("shcore.dll")] static extern int GetDpiForMonitor(IntPtr monitor, int type, out uint dpiX, out uint dpiY);
 
     void ShowUpdateButton()
     {
@@ -253,11 +310,17 @@ public partial class MainWindow : Window
     {
         if (_tabs.Count == 0) return;
         double reserved = 138 + 40 + 60 + (IsPrivate ? 90 : 0); // pulsanti finestra, "+", zona di trascinamento, badge
-        TabWidth = Math.Clamp((TabBar.ActualWidth - reserved) / _tabs.Count - 2, 56, 230);
+        int pinned = PinnedCount;
+        reserved += pinned * PinnedSlot;
+        // Etichette dei gruppi; le schede dei gruppi chiusi non occupano spazio
+        reserved += _tabs.Where(t => t.GroupStart).Sum(t => ChipWidth(t.Group!));
+        int normal = Math.Max(1, _tabs.Count(t => !t.IsPinned && !t.GroupFolded));
+        TabWidth = Math.Clamp((TabBar.ActualWidth - reserved) / normal - 2, 56, 230);
     }
 
     void SetFullscreen(bool on)
     {
+        if (!on) _userFullscreen = false;
         if (on == _fullscreen) return;
         _fullscreen = on;
         var vis = on ? Visibility.Collapsed : Visibility.Visible;
@@ -419,6 +482,20 @@ public partial class MainWindow : Window
             },
         };
 
+        // --- Schede e finestre
+        menu.Items.Add(MenuEntry("Nuova scheda", "", "Ctrl+T", () => _ = NewTab(NewTabUrl, focusAddress: true)));
+        menu.Items.Add(MenuEntry("Nuova finestra", "", "Ctrl+N", () => App.OpenWindow(false)));
+        menu.Items.Add(MenuEntry("Nuova finestra privata", "", "Ctrl+Maiusc+N", () => App.OpenWindow(true)));
+        menu.Items.Add(MenuEntry("Cerca nelle schede", "", "Ctrl+Maiusc+A", ShowTabSearch));
+        menu.Items.Add(SplitShown
+            ? MenuEntry("Chiudi la vista divisa", "", "", CloseSplit)
+            : MenuEntry("Vista divisa", "", "", SplitWithNewTab));
+        menu.Items.Add(new Separator { Background = Themes.Brush("Line"), Margin = new Thickness(4) });
+
+        // --- Zoom e schermo intero, sulla stessa riga
+        menu.Items.Add(ZoomMenuRow(menu));
+        menu.Items.Add(new Separator { Background = Themes.Brush("Line"), Margin = new Thickness(4) });
+
         // --- Download: gli ultimi file, poi il pannello completo
         var dl = MenuEntry("Download", "", "Ctrl+J", () => { });
         var recent = App.Downloads.Items.OrderByDescending(d => d.Started).Take(8).ToList();
@@ -489,16 +566,149 @@ public partial class MainWindow : Window
         }
         hi.Items.Add(new Separator { Background = Themes.Brush("Line"), Margin = new Thickness(4) });
         hi.Items.Add(MenuEntry("Mostra tutta la cronologia", "", "Ctrl+H", () => App.ShowSettings("history", this)));
-        if (_closedTabs.Count > 0)
-            hi.Items.Add(MenuEntry("Riapri la scheda chiusa", "", "Ctrl+Maiusc+T",
-                () => { if (_closedTabs.Count > 0) _ = NewTab(_closedTabs.Pop()); }));
+        if (RecentlyClosedMenu() is { } closedMenu) hi.Items.Add(closedMenu);
         menu.Items.Add(hi);
+        menu.Items.Add(new Separator { Background = Themes.Brush("Line"), Margin = new Thickness(4) });
+
+        // --- Azioni sulla pagina
+        bool page = _active?.View.CoreWebView2 != null;
+        var find = MenuEntry("Trova nella pagina", "", "Ctrl+F", FindInPage);
+        var print = MenuEntry("Stampa", "", "Ctrl+P", PrintPage);
+        var pip = MenuEntry("Video in una finestrella", "", "Alt+P", TogglePictureInPicture);
+        pip.ToolTip = "Picture-in-Picture: il video della pagina resta visibile sopra le altre finestre";
+        find.IsEnabled = print.IsEnabled = pip.IsEnabled = page;
+        menu.Items.Add(find);
+        menu.Items.Add(print);
+        menu.Items.Add(pip);
+        // Sottomenu: niente MenuEntry sul padre, il suo Click riceverebbe anche quelli delle voci figlie
+        var shot = new MenuItem { Header = "Screenshot", Icon = Glyph("") };
+        shot.Items.Add(MenuEntry("Parte visibile", "", "Ctrl+Maiusc+S", () => TakeScreenshot(false)));
+        shot.Items.Add(MenuEntry("Pagina intera", "", () => TakeScreenshot(true)));
+        shot.IsEnabled = page;
+        menu.Items.Add(shot);
+        var reader = MenuEntry("Modalità lettura", "", "F9", ToggleReader);
+        bool web = page && CurrentUrl(_active!).StartsWith("http", StringComparison.OrdinalIgnoreCase) && !NewTabPage.Is(CurrentUrl(_active!));
+        bool translated = web && IsTranslated(CurrentUrl(_active!));
+        var lang = System.Globalization.CultureInfo.GetCultureInfo(TargetLanguage).NativeName;
+        var translate = MenuEntry(translated ? "Mostra la pagina originale" : $"Traduci in {lang}", "", "", ToggleTranslate);
+        translate.ToolTip = translated ? null : "Con Google Traduttore: la pagina si riapre tradotta";
+        reader.IsEnabled = translate.IsEnabled = web;
+        menu.Items.Add(reader);
+        menu.Items.Add(translate);
+        menu.Items.Add(ToolsMenu(page));
 
         // --- Impostazioni: sempre l'ultima voce
         menu.Items.Add(new Separator { Background = Themes.Brush("Line"), Margin = new Thickness(4) });
+        menu.Items.Add(MenuEntry("Password", "", "", () => App.ShowSettings("passwords", this)));
         menu.Items.Add(MenuEntry("Impostazioni", "", "", () => App.ShowSettings("general", this)));
 
         menu.IsOpen = true;
+    }
+
+    // ================================================================== Zoom, schermo intero, trova, stampa
+
+    /// <summary>Gli stessi livelli di zoom di Chrome e Brave.</summary>
+    static readonly double[] ZoomLevels = { 0.25, 0.33, 0.5, 0.67, 0.75, 0.8, 0.9, 1, 1.1, 1.25, 1.5, 1.75, 2, 2.5, 3, 4, 5 };
+
+    /// <summary>Porta lo zoom della scheda al livello successivo (dir = 1) o precedente (dir = -1); 0 lo riporta al 100%.</summary>
+    void StepZoom(int dir)
+    {
+        if (_active?.View.CoreWebView2 == null) return;
+        var view = _active.View;
+        double z = view.ZoomFactor;
+        view.ZoomFactor = dir switch
+        {
+            > 0 => ZoomLevels.FirstOrDefault(l => l > z + 0.001, ZoomLevels[^1]),
+            < 0 => ZoomLevels.LastOrDefault(l => l < z - 0.001, ZoomLevels[0]),
+            _ => 1,
+        };
+        // ZoomFactorChanged arriva solo per lo zoom fatto dentro la pagina (Ctrl+rotellina), non per questo
+        UpdateZoomBadge();
+    }
+
+    /// <summary>Riga del menu ☰: "Zoom  −  100%  +  ⛶". Il menu resta aperto mentre si cambia lo zoom.</summary>
+    MenuItem ZoomMenuRow(ContextMenu menu)
+    {
+        bool page = _active?.View.CoreWebView2 != null;
+        var pct = new TextBlock
+        {
+            Width = 48, TextAlignment = TextAlignment.Center, VerticalAlignment = VerticalAlignment.Center,
+            Foreground = Themes.Brush("TextMain"), FontSize = 13,
+        };
+        void Refresh() => pct.Text = page ? $"{Math.Round(_active!.View.ZoomFactor * 100)}%" : "100%";
+        Refresh();
+
+        Button Small(string glyph, string tip, Action act)
+        {
+            var b = new Button
+            {
+                Style = (Style)FindResource("IconButton"), Content = glyph, ToolTip = tip,
+                Width = 30, Height = 28, FontSize = 12, Margin = new Thickness(1, 0, 1, 0),
+            };
+            b.Click += (_, ev) => { ev.Handled = true; act(); };
+            return b;
+        }
+
+        var minus = Small("", "Riduci (Ctrl + −)", () => { StepZoom(-1); Refresh(); });
+        var plus = Small("", "Ingrandisci (Ctrl + +)", () => { StepZoom(1); Refresh(); });
+        minus.IsEnabled = plus.IsEnabled = page;
+        pct.MouseLeftButtonUp += (_, _) => { StepZoom(0); Refresh(); };
+        pct.ToolTip = "Clic per tornare al 100% (Ctrl+0)";
+        var full = Small("", "Schermo intero (F11)", () => { menu.IsOpen = false; ToggleUserFullscreen(); });
+
+        var controls = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+        controls.Children.Add(minus);
+        controls.Children.Add(pct);
+        controls.Children.Add(plus);
+        controls.Children.Add(new Border { Width = 1, Height = 18, Margin = new Thickness(6, 0, 6, 0), Background = Themes.Brush("Line") });
+        controls.Children.Add(full);
+
+        var row = new DockPanel { LastChildFill = true };
+        DockPanel.SetDock(controls, Dock.Right);
+        row.Children.Add(controls);
+        row.Children.Add(new TextBlock { Text = "Zoom", VerticalAlignment = VerticalAlignment.Center });
+
+        // La riga in sé non è cliccabile: niente evidenziazione e il menu non si chiude
+        return new MenuItem
+        {
+            Header = row, Icon = Glyph(""), StaysOpenOnClick = true,
+            Padding = new Thickness(0), Margin = new Thickness(0, -3, 0, -3),
+        };
+    }
+
+    /// <summary>Schermo intero chiesto dall'utente (F11 o menu), da distinguere da quello di un video.</summary>
+    bool _userFullscreen;
+
+    void ToggleUserFullscreen()
+    {
+        if (_fullscreen) { SetFullscreen(false); return; }
+        SetFullscreen(true);
+        _userFullscreen = true;
+    }
+
+    void FindInPage()
+    {
+        if (_active?.View.CoreWebView2 == null) return;
+        // La barra di ricerca è quella del motore: si apre dando alla pagina la scorciatoia Ctrl+F.
+        _active.View.Focus();
+        Dispatcher.BeginInvoke(() =>
+        {
+            keybd_event(0x11, 0, 0, 0);              // Ctrl giù
+            keybd_event(0x46, 0, 0, 0);              // F giù
+            keybd_event(0x46, 0, KeyEventUp, 0);
+            keybd_event(0x11, 0, KeyEventUp, 0);
+        }, System.Windows.Threading.DispatcherPriority.Input);
+    }
+
+    const uint KeyEventUp = 0x0002;
+
+    [DllImport("user32.dll")]
+    static extern void keybd_event(byte vk, byte scan, uint flags, nint extra);
+
+    void PrintPage()
+    {
+        try { _active?.View.CoreWebView2?.ShowPrintUI(Microsoft.Web.WebView2.Core.CoreWebView2PrintDialogKind.Browser); }
+        catch (Exception ex) { App.Log(ex); }
     }
 
     // ================================================================== Schede
@@ -508,10 +718,12 @@ public partial class MainWindow : Window
     /// <param name="lazy">Scheda in background che non si carica finché non viene aperta (per le schede ripristinate).</param>
     /// <param name="incognito">Scheda in incognito anche in una finestra normale.</param>
     async Task<BrowserTab> NewTab(string? url, bool activate = true, int? index = null, bool focusAddress = false,
-                                  bool lazy = false, bool incognito = false)
+                                  bool lazy = false, bool incognito = false, bool pinned = false)
     {
-        var tab = new BrowserTab(CreateView()) { IsPrivate = IsPrivate || incognito, Owner = this };
-        if (index is int i && i >= 0 && i <= _tabs.Count) _tabs.Insert(i, tab); else _tabs.Add(tab);
+        var tab = new BrowserTab(CreateView()) { IsPrivate = IsPrivate || incognito, Owner = this, IsPinned = pinned };
+        // Le schede normali vanno sempre dopo quelle fissate (anche i link aperti da una scheda fissata).
+        if (index is int i && i >= 0 && i <= _tabs.Count) _tabs.Insert(pinned ? i : Math.Max(i, PinnedCount), tab);
+        else _tabs.Add(tab);
 
         if (lazy && !activate && _active != null && url != null)
         {
@@ -528,9 +740,23 @@ public partial class MainWindow : Window
     {
         // Un WebView2 senza motore inizializzato non occupa quasi nulla: il motore parte con EnsureCoreWebView2Async.
         var view = new WebView2 { Visibility = Visibility.Collapsed, DefaultBackgroundColor = LoadingBackground };
+        // La scheda può passare in un'altra finestra: si aggiorna quella che la contiene adesso.
+        view.ZoomFactorChanged += (_, _) => { if (GetWindow(view) is MainWindow w && w._active?.View == view) w.UpdateZoomBadge(); };
+        view.GotFocus += (_, _) => { if (GetWindow(view) is MainWindow w) w.OnViewFocused(view); }; // vista divisa
+        Grid.SetColumnSpan(view, 3); // tutta la larghezza (vedi MainWindow.Split.cs)
         WebHost.Children.Add(view);
         return view;
     }
+
+    void UpdateZoomBadge()
+    {
+        var z = _active?.View.CoreWebView2 != null ? _active.View.ZoomFactor : 1;
+        bool show = Math.Abs(z - 1) > 0.001;
+        ZoomBadge.Visibility = show ? Visibility.Visible : Visibility.Collapsed;
+        if (show) ZoomBadgeText.Text = $"{Math.Round(z * 100)}%";
+    }
+
+    void ZoomBadge_Click(object sender, RoutedEventArgs e) => StepZoom(0);
 
     static void SetAsleep(BrowserTab tab, string url)
     {
@@ -544,15 +770,17 @@ public partial class MainWindow : Window
     }
 
     /// <summary>Mette a riposo una scheda: chiude il suo motore (libera la RAM) e ricorda l'indirizzo.</summary>
-    void Sleep(BrowserTab tab)
+    /// <param name="force">Anche senza indirizzo (dopo un crash): la scheda riparte dalla Nuova scheda.</param>
+    void Sleep(BrowserTab tab, bool force = false)
     {
         var url = CurrentUrl(tab);
-        if (url.Length == 0) return;
+        if (url.Length == 0) { if (!force) return; url = NewTabUrl; }
         var old = tab.View;
         tab.View = CreateView();
         SetAsleep(tab, url);
         WebHost.Children.Remove(old);
         old.Dispose();
+        if (InSplit(tab)) ApplySplitLayout();
     }
 
     async Task Wake(BrowserTab tab)
@@ -590,7 +818,7 @@ public partial class MainWindow : Window
         NightMode.ApplyToProfile(core, Settings.NightMode);
         NewTabPage.Attach(core);
         core.Settings.IsStatusBarEnabled = true;
-        core.Settings.IsPasswordAutosaveEnabled = !tab.IsPrivate;
+        core.Settings.IsPasswordAutosaveEnabled = false; // le password le gestisce LightWeb (MainWindow.Passwords.cs)
         core.Settings.IsGeneralAutofillEnabled = !tab.IsPrivate;
         core.MemoryUsageTargetLevel = tab == _active ? CoreWebView2MemoryUsageTargetLevel.Normal : CoreWebView2MemoryUsageTargetLevel.Low;
 
@@ -608,6 +836,7 @@ public partial class MainWindow : Window
                 _ = w.NewTab(link, activate: false, index: w._tabs.IndexOf(tab) + 1, incognito: tab.IsPrivate);
                 return;
             }
+            if (w.OnPasswordMessage(tab, json, e.Source)) return;
             if (!NewTabPage.Is(e.Source)) return;
             var search = NewTabPage.Handle(json, reply => core.PostWebMessageAsJson(reply));
             if (!string.IsNullOrEmpty(search)) core.Navigate(ToUrl(search));
@@ -642,9 +871,13 @@ public partial class MainWindow : Window
         core.NavigationCompleted += (_, e) =>
         {
             tab.IsLoading = false;
+            if (NewTabPage.Is(core.Source)) tab.Favicon = AppIcon.Current; // non ha una favicon sua
+            // Da Nuova scheda a un sito senza favicon (non arriva FaviconChanged): via l'icona di LightWeb
+            else if (tab.Favicon == AppIcon.Current) tab.Favicon = null;
             if (tab.View == view) view.DefaultBackgroundColor = PageBackground(core.Source);
             if (e.IsSuccess) RecordHistory(tab);
             if (tab == tab.Owner._active) tab.Owner.UpdateUi();
+            if (e.IsSuccess && tab == tab.Owner._active) tab.Owner.OfferStoreExtension(core.Source);
         };
         core.SourceChanged += (_, _) => { if (tab == tab.Owner._active) tab.Owner.UpdateUi(); };
         core.HistoryChanged += (_, _) => { if (tab == tab.Owner._active) tab.Owner.UpdateUi(); };
@@ -660,19 +893,30 @@ public partial class MainWindow : Window
         };
         core.FaviconChanged += async (_, _) =>
         {
+            // La pagina Nuova scheda non ha una favicon: si usa l'icona di LightWeb.
+            if (NewTabPage.Is(core.Source)) { tab.Favicon = AppIcon.Current; return; }
             var bytes = await GetFaviconBytes(core);
             tab.Favicon = bytes == null ? null : FaviconCache.FromBytes(bytes);
             if (bytes != null && !tab.IsPrivate && tab.Host.Length > 0) FaviconCache.Save(tab.Host, bytes);
         };
         core.ContainsFullScreenElementChanged += (_, _) => tab.Owner.SetFullscreen(core.ContainsFullScreenElement);
+        core.ProcessFailed += (_, e) => tab.Owner.OnProcessFailed(tab, view, e);
         core.DownloadStarting += (_, e) => tab.Owner.OnDownloadStarting(e);
 
         // target=_blank, window.open, "Apri link in una nuova scheda" -> nuova scheda accanto
         core.NewWindowRequested += async (_, e) =>
         {
+            var w = tab.Owner;
+            // Popup aperti dalla pagina senza un clic: bloccati (salvo i siti a cui sono permessi)
+            if (!e.IsUserInitiated && !PopupsAllowedFor(CurrentUrl(tab)))
+            {
+                e.Handled = true; // window.open restituisce null: niente finestra
+                var blocked = e.Uri;
+                if (tab == w._active) w.ShowPopupBlocked(tab, blocked);
+                return;
+            }
             var deferral = e.GetDeferral();
             e.Handled = true;
-            var w = tab.Owner;
             // Un link aperto da una scheda in incognito resta in incognito.
             var nt = await w.NewTab(null, true, w._tabs.IndexOf(tab) + 1, incognito: tab.IsPrivate);
             if (nt.View.CoreWebView2 != null) e.NewWindow = nt.View.CoreWebView2;
@@ -712,11 +956,15 @@ public partial class MainWindow : Window
         tab.View.Visibility = Visibility.Visible;
         if (active) PlaceView(tab.View, top: true);
         else if (_active != null) PlaceView(_active.View, top: true);
+        if (InSplit(tab)) ApplySplitLayout();
     }
 
-    void Activate(BrowserTab tab, bool focusAddress = false)
+    /// <param name="keepFocus">Il focus è già nella pagina (clic nella vista divisa): non va spostato.</param>
+    void Activate(BrowserTab tab, bool focusAddress = false, bool keepFocus = false)
     {
+        if (tab.Group is { Collapsed: true } g) SetCollapsed(g, false); // si apre il gruppo della scheda
         _active = tab;
+        TouchMru(tab);
         var now = DateTime.UtcNow;
 
         // Una scheda senza motore resta nascosta finché il motore non è pronto (lo fa ShowView):
@@ -730,25 +978,29 @@ public partial class MainWindow : Window
                                    System.Windows.Threading.DispatcherPriority.Loaded);
         }
 
+        bool split = SplitShown;
         foreach (var t in _tabs)
         {
             bool on = t == tab;
+            bool visible = on || (split && InSplit(t)); // nella vista divisa si vedono tutte e due
             if (t.IsActive && !on) t.HiddenSince = now;
-            SetBackgroundState(t, !on || WindowState == WindowState.Minimized);
+            SetBackgroundState(t, !visible || WindowState == WindowState.Minimized);
             t.IsActive = on;
             // le schede senza motore (a riposo o non ancora caricate) restano nascoste; le altre restano vive sotto
             if (!on && t.View.CoreWebView2 == null) t.View.Visibility = Visibility.Collapsed;
             // Le schede in background chiedono al motore di usare meno memoria.
             if (t.View.CoreWebView2 is { } c)
-                c.MemoryUsageTargetLevel = (on || t.IsPlayingAudio) && WindowState != WindowState.Minimized
+                c.MemoryUsageTargetLevel = (visible || t.IsPlayingAudio) && WindowState != WindowState.Minimized
                     ? CoreWebView2MemoryUsageTargetLevel.Normal : CoreWebView2MemoryUsageTargetLevel.Low;
         }
         tab.Suspended = false; // una scheda sospesa riprende da sola quando torna visibile
         if (tab.IsAsleep) _ = Wake(tab);
+        ApplySplitLayout();
+        ClosePasswordPopups(keepPromptFor: true);
         _addressDirty = false;
         UpdateUi();
         if (focusAddress) Dispatcher.BeginInvoke(() => { AddressBar.Focus(); AddressBar.SelectAll(); });
-        else tab.View.Focus();
+        else if (!keepFocus) tab.View.Focus();
     }
 
     void CloseTab(BrowserTab tab)
@@ -756,7 +1008,8 @@ public partial class MainWindow : Window
         int idx = _tabs.IndexOf(tab);
         if (idx < 0) return;
         var url = CurrentUrl(tab);
-        if (url.Length > 0 && !tab.IsPrivate) _closedTabs.Push(url); // le schede in incognito non si possono riaprire
+        RememberClosedTab(tab); // le schede in incognito non si possono riaprire
+        SplitTabGone(tab);
 
         _tabs.Remove(tab);
         WebHost.Children.Remove(tab.View);
@@ -769,7 +1022,9 @@ public partial class MainWindow : Window
     void Tab_MouseDown(object sender, MouseButtonEventArgs e)
     {
         if ((sender as FrameworkElement)?.Tag is not BrowserTab tab) return;
+        HideTabPreview();
         if (e.ChangedButton == MouseButton.Middle) CloseTab(tab);
+        else if (e.ChangedButton == MouseButton.Left && tab.IsPinned) Activate(tab); // le schede fissate non si trascinano
         else if (e.ChangedButton == MouseButton.Left)
         {
             Activate(tab);
@@ -815,9 +1070,12 @@ public partial class MainWindow : Window
     /// <summary>Posizione nella barra delle schede corrispondente al punto (0 = prima scheda, Count = in fondo).</summary>
     int TabIndexAt(Point pixels)
     {
-        var p = TabStrip.PointFromScreen(pixels);
-        if (p.X < 0) return 0;
-        return Math.Clamp((int)((p.X + TabWidth / 2) / (TabWidth + 2)), 0, _tabs.Count);
+        // Le schede hanno larghezze diverse (fissate, etichette dei gruppi, gruppi chiusi): conta la posizione vera
+        double x = TabStrip.PointFromScreen(pixels).X;
+        int pinned = PinnedCount;
+        for (int i = pinned; i < _tabs.Count; i++)
+            if (Container(_tabs[i]) is { ActualWidth: > 0 } c && x < LayoutX(c) + c.ActualWidth / 2) return i;
+        return _tabs.Count;
     }
 
     /// <summary>Toglie la scheda da questa finestra senza chiuderla (la pagina resta viva).</summary>
@@ -825,6 +1083,7 @@ public partial class MainWindow : Window
     {
         int idx = _tabs.IndexOf(tab);
         if (idx < 0) return false;
+        SplitTabGone(tab);
         bool wasActive = tab == _active;
         _tabs.Remove(tab);
         WebHost.Children.Remove(tab.View);
@@ -839,7 +1098,9 @@ public partial class MainWindow : Window
     {
         tab.Owner = this;
         tab.IsActive = false;
-        _tabs.Insert(Math.Clamp(index, 0, _tabs.Count), tab);
+        tab.IsPinned = false; // spostata in un'altra finestra torna una scheda normale
+        tab.Group = null;     // i gruppi sono della finestra
+        _tabs.Insert(Math.Clamp(index, PinnedCount, _tabs.Count), tab);
         if (!WebHost.Children.Contains(tab.View)) WebHost.Children.Add(tab.View);
         Activate(tab);
         if (tab.View.CoreWebView2 != null) ShowView(tab);
@@ -936,6 +1197,30 @@ public partial class MainWindow : Window
     void ShowTabMenu(BrowserTab tab, UIElement target)
     {
         var menu = new ContextMenu { PlacementTarget = target, Placement = PlacementMode.Bottom };
+        menu.Items.Add(MenuEntry("Nuova scheda a destra", "", "", async () =>
+        {
+            var g = tab.Group;
+            var nt = await NewTab(NewTabUrl, true, _tabs.IndexOf(tab) + 1, focusAddress: true);
+            // accanto all'ultima scheda di un gruppo: entra anche lei nel gruppo (come in Chrome)
+            if (g != null && nt.Group == null && _tabs.IndexOf(nt) == LastIndexOf(g) + 1) { nt.Group = g; RefreshGroups(); RecomputeTabWidth(); }
+        }));
+        AddGroupMenuItems(menu, tab);
+        // Vista divisa
+        if (InSplit(tab))
+        {
+            menu.Items.Add(MenuEntry("Inverti i lati della vista divisa", "", "", SwapSplit));
+            menu.Items.Add(MenuEntry("Chiudi la vista divisa", "", "", CloseSplit));
+        }
+        else if (_active != null && tab != _active)
+            menu.Items.Add(MenuEntry("Affianca alla scheda aperta", "", "", () => OpenSplit(_active!, tab)));
+        else
+            menu.Items.Add(MenuEntry("Affianca a una nuova scheda", "", "", SplitWithNewTab));
+        menu.Items.Add(new Separator { Background = Themes.Brush("Line"), Margin = new Thickness(4) });
+        var pin = MenuEntry(tab.IsPinned ? "Sblocca scheda" : "Fissa scheda", tab.IsPinned ? "" : "", "",
+                            () => SetPinned(tab, !tab.IsPinned));
+        pin.ToolTip = "Le schede fissate restano a sinistra, mostrano solo l'icona e si riaprono a ogni avvio";
+        pin.IsEnabled = !tab.IsPrivate; // le schede in incognito non si ricordano
+        menu.Items.Add(pin);
         menu.Items.Add(MenuEntry(tab.IsMuted ? "Riattiva audio della scheda" : "Disattiva audio della scheda",
             tab.IsMuted ? "" : "", "Ctrl+M", () => ToggleMute(tab)));
         menu.Items.Add(MenuEntry("Ricarica", "", "F5", () => { if (tab.IsAsleep) Activate(tab); else tab.View.Reload(); }));
@@ -957,7 +1242,277 @@ public partial class MainWindow : Window
         });
         others.IsEnabled = _tabs.Count > 1;
         menu.Items.Add(others);
+        var right = MenuEntry("Chiudi le schede a destra", "", "", () =>
+        {
+            foreach (var t in _tabs.Skip(_tabs.IndexOf(tab) + 1).ToList()) CloseTab(t);
+        });
+        right.IsEnabled = _tabs.IndexOf(tab) < _tabs.Count - 1;
+        menu.Items.Add(right);
+        if (RecentlyClosed.Count > 0)
+        {
+            menu.Items.Add(new Separator { Background = Themes.Brush("Line"), Margin = new Thickness(4) });
+            menu.Items.Add(MenuEntry(RecentlyClosed[0].IsWindow ? "Riapri la finestra chiusa" : "Riapri la scheda chiusa", "", "Ctrl+Maiusc+T", ReopenLastClosed));
+        }
         menu.IsOpen = true;
+    }
+
+    // ================================================================== Avviso breve in basso
+
+    Popup? _toast;
+    System.Windows.Threading.DispatcherTimer? _toastTimer;
+
+    /// <summary>Messaggio breve in basso al centro della pagina, che sparisce da solo.</summary>
+    void ShowToast(string text, string glyph = "", Action? onClick = null)
+    {
+        var row = new StackPanel { Orientation = Orientation.Horizontal };
+        row.Children.Add(new TextBlock
+        {
+            Text = glyph, FontFamily = (FontFamily)FindResource("Icons"), FontSize = 14, Foreground = Themes.Brush("Accent"),
+            VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 10, 0),
+        });
+        row.Children.Add(new TextBlock { Text = text, FontSize = 13, Foreground = Themes.Brush("TextMain"), VerticalAlignment = VerticalAlignment.Center });
+        var box = new Border
+        {
+            Child = row, Background = Themes.Brush("PanelBg"), BorderBrush = Themes.Brush("Line"), BorderThickness = new Thickness(1),
+            CornerRadius = new CornerRadius(10), Padding = new Thickness(16, 10, 16, 10), Margin = new Thickness(12),
+            Effect = new System.Windows.Media.Effects.DropShadowEffect { BlurRadius = 16, ShadowDepth = 4, Opacity = 0.45, Color = Colors.Black },
+        };
+        if (onClick != null)
+        {
+            box.Cursor = Cursors.Hand;
+            box.MouseLeftButtonUp += (_, _) => { if (_toast != null) _toast.IsOpen = false; onClick(); };
+        }
+        if (_toast != null) _toast.IsOpen = false;
+        _toast = new Popup
+        {
+            Child = box, AllowsTransparency = true, PlacementTarget = WebHost, Placement = PlacementMode.Custom,
+            CustomPopupPlacementCallback = (size, target, _) => new[]
+            {
+                new CustomPopupPlacement(new Point((target.Width - size.Width) / 2, target.Height - size.Height - 16), PopupPrimaryAxis.None),
+            },
+        };
+        _toast.IsOpen = true;
+        _toastTimer?.Stop();
+        _toastTimer = new System.Windows.Threading.DispatcherTimer { Interval = TimeSpan.FromSeconds(2.8) };
+        _toastTimer.Tick += (_, _) => { _toastTimer!.Stop(); if (_toast != null) _toast.IsOpen = false; };
+        _toastTimer.Start();
+    }
+
+    // ================================================================== Picture-in-Picture
+
+    /// <summary>
+    /// Stacca in una finestrella sempre in primo piano il video principale della pagina (quello che sta andando,
+    /// altrimenti il più grande); se ce n'è già uno staccato lo riporta nella pagina.
+    /// </summary>
+    async void TogglePictureInPicture()
+    {
+        if (_active?.View.CoreWebView2 is not { } core) return;
+        const string script = """
+            (async () => {
+              if (document.pictureInPictureElement) { await document.exitPictureInPicture(); return 'exit'; }
+              const vs = [...document.querySelectorAll('video')].filter(v => v.readyState > 0 && v.clientWidth > 0);
+              if (!vs.length) return 'none';
+              vs.sort((a, b) => b.clientWidth * b.clientHeight - a.clientWidth * a.clientHeight);
+              const v = vs.find(x => !x.paused) || vs[0];
+              v.removeAttribute('disablepictureinpicture');
+              try { await v.requestPictureInPicture(); return 'ok'; } catch (e) { return 'error:' + e.message; }
+            })()
+            """;
+        try
+        {
+            // Con userGesture il motore lo tratta come un clic dell'utente (il Picture-in-Picture lo richiede).
+            var args = JsonSerializer.Serialize(new { expression = script, awaitPromise = true, userGesture = true, returnByValue = true });
+            var json = await core.CallDevToolsProtocolMethodAsync("Runtime.evaluate", args);
+            using var doc = JsonDocument.Parse(json);
+            var r = doc.RootElement.TryGetProperty("result", out var res) && res.TryGetProperty("value", out var v) ? v.GetString() : null;
+            if (r == "none") ShowToast("In questa pagina non c'è un video da staccare", "");
+            else if (r?.StartsWith("error") == true) ShowToast("Questo video non si può staccare", "");
+        }
+        catch (Exception ex) { App.Log(ex); }
+    }
+
+    // ================================================================== Screenshot della pagina
+
+    /// <summary>
+    /// Fotografa la pagina (solo la parte visibile o tutta, anche quella da scorrere), la salva come PNG
+    /// nella cartella dei download e la copia negli appunti.
+    /// </summary>
+    async void TakeScreenshot(bool fullPage)
+    {
+        if (_active?.View.CoreWebView2 is not { } core) return;
+        try
+        {
+            object args;
+            if (fullPage)
+            {
+                // Misura dell'intera pagina in pixel CSS; oltre 16.000 px il motore non riesce a fotografare.
+                using var m = JsonDocument.Parse(await core.CallDevToolsProtocolMethodAsync("Page.getLayoutMetrics", "{}"));
+                var size = m.RootElement.TryGetProperty("cssContentSize", out var cs) ? cs : m.RootElement.GetProperty("contentSize");
+                // Alla risoluzione dello schermo (nitida come la parte visibile), entro il limite di 16.000 px reali
+                double scale = VisualTreeHelper.GetDpi(this).DpiScaleX * (_active.View.ZoomFactor > 0 ? _active.View.ZoomFactor : 1);
+                double w = size.GetProperty("width").GetDouble(), h = Math.Min(size.GetProperty("height").GetDouble(), 16000 / scale);
+                args = new { format = "png", captureBeyondViewport = true, clip = new { x = 0, y = 0, width = w, height = h, scale } };
+            }
+            else args = new { format = "png" };
+
+            using var r = JsonDocument.Parse(await core.CallDevToolsProtocolMethodAsync("Page.captureScreenshot", JsonSerializer.Serialize(args)));
+            var bytes = Convert.FromBase64String(r.RootElement.GetProperty("data").GetString() ?? "");
+
+            var host = HostOf(CurrentUrl(_active)) is { Length: > 0 } hh ? AppSettings.SiteKey(hh) : "pagina";
+            Directory.CreateDirectory(Settings.DownloadDir);
+            var path = Path.Combine(Settings.DownloadDir, $"Screenshot {host} {DateTime.Now:yyyy-MM-dd HH.mm.ss}.png");
+            await File.WriteAllBytesAsync(path, bytes);
+
+            using (var ms = new MemoryStream(bytes))
+            {
+                var img = new System.Windows.Media.Imaging.BitmapImage();
+                img.BeginInit(); img.CacheOption = System.Windows.Media.Imaging.BitmapCacheOption.OnLoad; img.StreamSource = ms; img.EndInit();
+                try { Clipboard.SetImage(img); } catch { /* appunti occupati da un altro programma: resta il file */ }
+            }
+            ShowToast("Screenshot salvato nei download e copiato negli appunti · clic per aprirlo", "", () => Shell(path));
+        }
+        catch (Exception ex)
+        {
+            App.Log(ex);
+            ShowToast("Non è stato possibile fare lo screenshot di questa pagina", "");
+        }
+    }
+
+    // ================================================================== Cerca nelle schede
+
+    public sealed record TabHit(BrowserTab Tab, MainWindow Window, string Title, string Sub, ImageSource? Icon)
+    {
+        public bool NoIcon => Icon == null;
+    }
+
+    void TabSearch_Click(object sender, RoutedEventArgs e) => ShowTabSearch();
+
+    void ShowTabSearch()
+    {
+        TabSearchBox.Text = "";
+        RefreshTabSearch();
+        TabSearchPopup.IsOpen = true;
+        Dispatcher.BeginInvoke(() =>
+        {
+            // La pagina web è una finestra nativa che tiene la tastiera: il focus va dato alla finestra del popup.
+            if (PresentationSource.FromVisual(TabSearchBox) is HwndSource src) SetFocus(src.Handle);
+            Keyboard.Focus(TabSearchBox);
+        }, System.Windows.Threading.DispatcherPriority.Input);
+    }
+
+    [DllImport("user32.dll")] static extern IntPtr SetFocus(IntPtr hwnd);
+
+    /// <summary>Le schede di tutte le finestre (prima questa), filtrate per titolo o indirizzo.</summary>
+    void RefreshTabSearch()
+    {
+        var q = TabSearchBox.Text.Trim();
+        TabSearchHint.Visibility = q.Length == 0 ? Visibility.Visible : Visibility.Collapsed;
+        var windows = Application.Current.Windows.OfType<MainWindow>()
+                                 .OrderBy(w => w == this ? 0 : 1).ToList();
+        var hits = new List<TabHit>();
+        foreach (var w in windows)
+            foreach (var t in w._tabs)
+            {
+                var url = CurrentUrl(t);
+                bool newTab = NewTabPage.Is(url);
+                var sub = newTab ? "Nuova scheda" : HostOf(url) is { Length: > 0 } h ? AppSettings.SiteKey(h) : url;
+                if (w != this) sub += w.IsPrivate ? "  ·  finestra privata" : "  ·  altra finestra";
+                if (q.Length > 0 && !t.Title.Contains(q, StringComparison.CurrentCultureIgnoreCase)
+                                 && !url.Contains(q, StringComparison.OrdinalIgnoreCase)) continue;
+                hits.Add(new TabHit(t, w, t.Title, sub, t.Favicon));
+            }
+        TabSearchList.ItemsSource = hits;
+        TabSearchEmpty.Visibility = hits.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
+        // Selezionata la scheda attiva quando non si cerca niente, altrimenti il primo risultato
+        TabSearchList.SelectedItem = q.Length == 0 ? hits.FirstOrDefault(h => h.Tab == _active) ?? hits.FirstOrDefault() : hits.FirstOrDefault();
+        if (TabSearchList.SelectedItem != null) TabSearchList.ScrollIntoView(TabSearchList.SelectedItem);
+    }
+
+    void TabSearchBox_TextChanged(object sender, TextChangedEventArgs e) => RefreshTabSearch();
+
+    void TabSearchBox_PreviewKeyDown(object sender, KeyEventArgs e)
+    {
+        int n = TabSearchList.Items.Count, i = TabSearchList.SelectedIndex;
+        switch (e.Key)
+        {
+            case Key.Down when n > 0: TabSearchList.SelectedIndex = (i + 1) % n; break;
+            case Key.Up when n > 0: TabSearchList.SelectedIndex = (i - 1 + n) % n; break;
+            case Key.Enter: if (TabSearchList.SelectedItem is TabHit h) GoToTab(h); break;
+            case Key.Escape: TabSearchPopup.IsOpen = false; _active?.View.Focus(); break;
+            default: return;
+        }
+        if (TabSearchList.SelectedItem != null) TabSearchList.ScrollIntoView(TabSearchList.SelectedItem);
+        e.Handled = true;
+    }
+
+    void TabSearchItem_Click(object sender, MouseButtonEventArgs e)
+    {
+        // Il clic sulla X della riga chiude la scheda (vedi TabSearchClose_Click), non la apre
+        if (e.OriginalSource is DependencyObject d && FindParent<Button>(d) != null) return;
+        if ((sender as ListBoxItem)?.DataContext is TabHit h) GoToTab(h);
+    }
+
+    void GoToTab(TabHit h)
+    {
+        TabSearchPopup.IsOpen = false;
+        if (!h.Window._tabs.Contains(h.Tab)) return;
+        h.Window.Activate(h.Tab);
+        if (h.Window != this)
+        {
+            if (h.Window.WindowState == WindowState.Minimized) h.Window.WindowState = WindowState.Normal;
+            h.Window.Activate();
+        }
+    }
+
+    void TabSearchClose_Click(object sender, RoutedEventArgs e)
+    {
+        if ((sender as FrameworkElement)?.Tag is not TabHit h) return;
+        e.Handled = true;
+        bool lastOfThis = h.Window == this && _tabs.Count == 1;
+        h.Window.CloseTab(h.Tab);
+        if (lastOfThis) return; // la finestra si è chiusa
+        RefreshTabSearch();
+        TabSearchBox.Focus();
+    }
+
+    static T? FindParent<T>(DependencyObject? d) where T : DependencyObject
+    {
+        while (d != null && d is not T) d = d is Visual or System.Windows.Media.Media3D.Visual3D ? VisualTreeHelper.GetParent(d) : LogicalTreeHelper.GetParent(d);
+        return d as T;
+    }
+
+    // ================================================================== Schede fissate
+
+    const double PinnedSlot = 42; // larghezza di una scheda fissata (40, vedi MainWindow.xaml) + margine
+
+    int PinnedCount => _tabs.Count(t => t.IsPinned);
+
+    void SetPinned(BrowserTab tab, bool pinned)
+    {
+        int from = _tabs.IndexOf(tab);
+        if (from < 0 || tab.IsPinned == pinned || (pinned && tab.IsPrivate)) return;
+        int pinnedBefore = PinnedCount;
+        tab.IsPinned = pinned;
+        if (pinned) tab.Group = null; // le schede fissate non stanno nei gruppi
+        // Fissata: diventa l'ultima delle fissate. Sbloccata: la prima delle normali.
+        int to = pinned ? pinnedBefore : pinnedBefore - 1;
+        if (from != to) _tabs.Move(from, to);
+        RefreshGroups();
+        RecomputeTabWidth();
+        SavePinnedTabs();
+        Settings.Save();
+    }
+
+    /// <summary>
+    /// Ricorda le schede fissate delle finestre normali. Chiudendo una finestra le sue schede fissate
+    /// si ricordano solo se è l'ultima rimasta (come in Chrome).
+    /// </summary>
+    static void SavePinnedTabs(MainWindow? closing = null)
+    {
+        var windows = Application.Current.Windows.OfType<MainWindow>().Where(w => !w.IsPrivate && w != closing).ToList();
+        if (windows.Count == 0 && closing != null) windows.Add(closing);
+        Settings.PinnedTabs = windows.SelectMany(w => w._tabs.Where(t => t.IsPinned))
+                                     .Select(CurrentUrl).Where(u => u.Length > 0).ToList();
     }
 
     MenuItem MenuEntry(string header, string glyph, string shortcut, Action action)
@@ -1358,6 +1913,8 @@ public partial class MainWindow : Window
         FwdBtn.IsEnabled = core?.CanGoForward ?? false;
         ReloadBtn.Content = t.IsLoading ? "" : "";
         ReloadBtn.ToolTip = t.IsLoading ? "Interrompi" : "Ricarica (F5)";
+        UpdateZoomBadge();
+        UpdateExtensionsButton();
 
         var src = CurrentUrl(t);
         if (NewTabPage.Is(src)) src = ""; // pagina Nuova scheda: barra indirizzi vuota, pronta per cercare
@@ -1378,7 +1935,9 @@ public partial class MainWindow : Window
 
     static string CurrentUrl(BrowserTab t)
     {
-        var src = t.View.CoreWebView2?.Source ?? t.PendingUri ?? "";
+        string src;
+        try { src = t.View.CoreWebView2?.Source ?? t.PendingUri ?? ""; }
+        catch { src = t.PendingUri ?? ""; } // motore caduto: resta l'ultimo indirizzo noto
         return src == "about:blank" ? "" : src;
     }
 
@@ -1405,8 +1964,9 @@ public partial class MainWindow : Window
     {
         input = input.Trim();
         if (NewTabPage.Is(input) || NewTabPage.Is("https://" + input)) return NewTabPage.Url;
+        if (Settings.MatchKeyword(input) is { } kw) return kw.Url; // "yt gatti" → ricerca su YouTube
         if (Uri.TryCreate(input, UriKind.Absolute, out var u) &&
-            u.Scheme is "http" or "https" or "file" or "about" or "edge")
+            u.Scheme is "http" or "https" or "file" or "about" or "edge" or "view-source")
             return input;
         if (!input.Contains(' ') && (input.Contains('.') || input.StartsWith("localhost", StringComparison.OrdinalIgnoreCase)))
             return "https://" + input;
@@ -1476,7 +2036,9 @@ public partial class MainWindow : Window
 
         var list = new List<Suggestion>();
         var target = ToUrl(text);
-        if (target.StartsWith("http") && !target.StartsWith(Settings.SearchUrlFor(text)))
+        if (Settings.MatchKeyword(text) is { } kw)
+            list.Add(new Suggestion("", kw.Query, $"  —  Cerca su {kw.Keyword.Name}", kw.Url));
+        else if (target.StartsWith("http") && !target.StartsWith(Settings.SearchUrlFor(text)))
             list.Add(new Suggestion("", text, "", target));
         list.Add(new Suggestion("", text, $"  —  Cerca con {SearchEngines.Name(Settings)}", Settings.SearchUrlFor(text)));
 
@@ -1544,12 +2106,21 @@ public partial class MainWindow : Window
         var alt = Keyboard.Modifiers.HasFlag(ModifierKeys.Alt);
         var key = e.Key == Key.System ? e.SystemKey : e.Key;
 
-        if (ctrl && shift && key == Key.N) { e.Handled = true; App.OpenWindow(true); }
+        if (key == Key.F11 && !ctrl && !alt) { e.Handled = true; ToggleUserFullscreen(); }
+        else if (key == Key.Escape && _userFullscreen) { e.Handled = true; SetFullscreen(false); }
+        else if (ctrl && shift && key == Key.N) { e.Handled = true; App.OpenWindow(true); }
         else if (ctrl && shift && key == Key.P) { e.Handled = true; NewIncognitoTab(); }
+        else if (ctrl && shift && key == Key.A) { e.Handled = true; ShowTabSearch(); }
+        else if (ctrl && shift && key == Key.S) { e.Handled = true; TakeScreenshot(false); }
+        else if (key == Key.F9 && !ctrl && !alt) { e.Handled = true; ToggleReader(); }
+        else if ((key == Key.F12 && !ctrl && !alt) || (ctrl && shift && (key == Key.I || key == Key.J))) { e.Handled = true; OpenDevTools(); }
+        else if (ctrl && !shift && !alt && key == Key.U) { e.Handled = true; ViewSource(); }
+        else if (shift && !ctrl && !alt && key == Key.Escape) { e.Handled = true; OpenTaskManager(); }
         else if (ctrl && !shift && key == Key.M) { e.Handled = true; if (_active != null) ToggleMute(_active); }
         else if (alt && !ctrl && key == Key.N) { e.Handled = true; ToggleNightMode(); }
         else if (alt && !ctrl && key == Key.F) { e.Handled = true; ShowMainMenu(); }
-        else if (ctrl && shift && key == Key.T) { e.Handled = true; if (_closedTabs.Count > 0) await NewTab(_closedTabs.Pop()); }
+        else if (alt && !ctrl && key == Key.P) { e.Handled = true; TogglePictureInPicture(); }
+        else if (ctrl && shift && key == Key.T) { e.Handled = true; ReopenLastClosed(); }
         else if (ctrl && shift && key == Key.B) { e.Handled = true; Settings.ShowBookmarksBar = !Settings.ShowBookmarksBar; App.NotifySettingsChanged(); }
         else if (ctrl && key == Key.N) { e.Handled = true; App.OpenWindow(false); }
         else if (ctrl && key == Key.T) { e.Handled = true; await NewTab(NewTabUrl, focusAddress: true); }
@@ -1562,9 +2133,19 @@ public partial class MainWindow : Window
         else if (ctrl && key == Key.Tab && _active != null && _tabs.Count > 1)
         {
             e.Handled = true;
-            int i = _tabs.IndexOf(_active);
-            Activate(_tabs[(i + (shift ? _tabs.Count - 1 : 1)) % _tabs.Count]);
+            CtrlTab(back: shift); // nell'ordine di uso, vedi MainWindow.TabSwitch.cs
         }
+        else if (ctrl && (key == Key.PageDown || key == Key.PageUp) && _active != null && _tabs.Count > 1)
+        {
+            // Ctrl+PagGiù / PagSu: scheda successiva / precedente nell'ordine della barra
+            e.Handled = true;
+            int i = _tabs.IndexOf(_active);
+            Activate(_tabs[(i + (key == Key.PageUp ? _tabs.Count - 1 : 1)) % _tabs.Count]);
+        }
+        // Zoom anche quando il cursore è nella barra indirizzi (dentro la pagina ci pensa già il motore)
+        else if (ctrl && !alt && (key == Key.OemPlus || key == Key.Add)) { e.Handled = true; StepZoom(1); }
+        else if (ctrl && !alt && (key == Key.OemMinus || key == Key.Subtract)) { e.Handled = true; StepZoom(-1); }
+        else if (ctrl && !alt && (key == Key.D0 || key == Key.NumPad0)) { e.Handled = true; StepZoom(0); }
         else if (ctrl && key >= Key.D1 && key <= Key.D9 && _tabs.Count > 0)
         {
             e.Handled = true;

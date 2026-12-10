@@ -66,6 +66,9 @@ public sealed class BrowserTab : INotifyPropertyChanged
 
     public int Blocked { get; set; }
 
+    /// <summary>Ultima volta che la pagina si è interrotta (per non ricaricarla all'infinito).</summary>
+    public DateTime LastCrash { get; set; }
+
     /// <summary>Il motore passa le richieste al blocco annunci (vedi MainWindow.UpdateRequestFilter).</summary>
     public bool RequestFilterOn { get; set; }
 
@@ -78,8 +81,31 @@ public sealed class BrowserTab : INotifyPropertyChanged
     bool _isLoading;
     public bool IsLoading { get => _isLoading; set => Set(ref _isLoading, value); }
 
+    bool _isPinned;
+    /// <summary>Scheda fissata: solo l'icona, sempre a sinistra, riaperta a ogni avvio.</summary>
+    public bool IsPinned { get => _isPinned; set => Set(ref _isPinned, value); }
+
     bool _isActive;
     public bool IsActive { get => _isActive; set => Set(ref _isActive, value); }
+
+    /// <summary>Nome utente scritto in una pagina di accesso in due passaggi (la password arriva nella pagina dopo).</summary>
+    public (string Origin, string User, DateTime At)? PendingLogin { get; set; }
+
+    bool _inSplit;
+    /// <summary>La scheda è in vista divisa con un'altra (icona sulla scheda).</summary>
+    public bool InSplit { get => _inSplit; set => Set(ref _inSplit, value); }
+
+    TabGroup? _group;
+    /// <summary>Gruppo della scheda (null = nessuno). Le schede di un gruppo stanno sempre una accanto all'altra.</summary>
+    public TabGroup? Group { get => _group; set => Set(ref _group, value); }
+
+    bool _groupStart;
+    /// <summary>Prima scheda del gruppo: davanti a lei compare l'etichetta del gruppo.</summary>
+    public bool GroupStart { get => _groupStart; set => Set(ref _groupStart, value); }
+
+    bool _groupFolded;
+    /// <summary>Il gruppo è chiuso: della scheda resta visibile al massimo l'etichetta.</summary>
+    public bool GroupFolded { get => _groupFolded; set => Set(ref _groupFolded, value); }
 
     public event PropertyChangedEventHandler? PropertyChanged;
 

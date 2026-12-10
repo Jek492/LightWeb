@@ -72,9 +72,10 @@
                 <ListBoxItem Tag="shields"><StackPanel Orientation="Horizontal"><TextBlock Style="{StaticResource NavGlyph}" Text="&#xEA18;"/><TextBlock Text="Protezione"/></StackPanel></ListBoxItem>
                 <ListBoxItem Tag="downloads"><StackPanel Orientation="Horizontal"><TextBlock Style="{StaticResource NavGlyph}" Text="&#xE896;"/><TextBlock Text="Download"/></StackPanel></ListBoxItem>
                 <ListBoxItem Tag="bookmarks"><StackPanel Orientation="Horizontal"><TextBlock Style="{StaticResource NavGlyph}" Text="&#xE734;"/><TextBlock Text="Preferiti"/></StackPanel></ListBoxItem>
+                <ListBoxItem Tag="extensions"><StackPanel Orientation="Horizontal"><TextBlock Style="{StaticResource NavGlyph}" Text="&#xEA86;"/><TextBlock Text="Estensioni"/></StackPanel></ListBoxItem>
+                <ListBoxItem Tag="passwords"><StackPanel Orientation="Horizontal"><TextBlock Style="{StaticResource NavGlyph}" Text="&#xE8D7;"/><TextBlock Text="Password"/></StackPanel></ListBoxItem>
                 <ListBoxItem Tag="history"><StackPanel Orientation="Horizontal"><TextBlock Style="{StaticResource NavGlyph}" Text="&#xE81C;"/><TextBlock Text="Cronologia"/></StackPanel></ListBoxItem>
                 <ListBoxItem Tag="import"><StackPanel Orientation="Horizontal"><TextBlock Style="{StaticResource NavGlyph}" Text="&#xE8B5;"/><TextBlock Text="Importa da Brave"/></StackPanel></ListBoxItem>
-                <ListBoxItem Tag="sync"><StackPanel Orientation="Horizontal"><TextBlock Style="{StaticResource NavGlyph}" Text="&#xE895;"/><TextBlock Text="Sincronizzazione"/></StackPanel></ListBoxItem>
                 <ListBoxItem Tag="privacy"><StackPanel Orientation="Horizontal"><TextBlock Style="{StaticResource NavGlyph}" Text="&#xE72E;"/><TextBlock Text="Privacy e dati"/></StackPanel></ListBoxItem>
                 <ListBoxItem Tag="about"><StackPanel Orientation="Horizontal"><TextBlock Style="{StaticResource NavGlyph}" Text="&#xE946;"/><TextBlock Text="Informazioni"/></StackPanel></ListBoxItem>
             </ListBox>
@@ -87,6 +88,16 @@
                 <!-- ===== Generale ===== -->
                 <StackPanel x:Name="SecGeneral" Tag="general">
                     <TextBlock Style="{StaticResource SectionTitle}" Text="Generale"/>
+                    <Border Style="{StaticResource Card}">
+                        <DockPanel Style="{StaticResource Row}">
+                            <Button x:Name="DefaultBrowserButton" DockPanel.Dock="Right" Style="{StaticResource PrimaryButton}" Content="Rendi predefinito"
+                                    Click="DefaultBrowser_Click" VerticalAlignment="Center"/>
+                            <StackPanel Margin="0,0,20,0">
+                                <TextBlock Style="{StaticResource RowTitle}" Text="Browser predefinito"/>
+                                <TextBlock x:Name="DefaultBrowserText" Style="{StaticResource RowDesc}" TextWrapping="Wrap"/>
+                            </StackPanel>
+                        </DockPanel>
+                    </Border>
                     <Border Style="{StaticResource Card}">
                         <StackPanel>
                             <DockPanel Style="{StaticResource Row}">
@@ -187,6 +198,29 @@
                             <TextBox x:Name="CustomSearchBox" Style="{StaticResource Field}" Margin="28,4,0,0" TextChanged="CustomSearch_TextChanged"/>
                             <TextBlock x:Name="CustomSearchHint" Style="{StaticResource RowDesc}" Margin="28,6,0,0"
                                        Text="Scrivi l'indirizzo di ricerca con %s al posto delle parole cercate, es. https://www.youtube.com/results?search_query=%s"/>
+                        </StackPanel>
+                    </Border>
+                    <Border Style="{StaticResource Card}">
+                        <StackPanel Margin="0,8">
+                            <TextBlock Style="{StaticResource RowTitle}" Text="Scorciatoie di ricerca"/>
+                            <TextBlock Style="{StaticResource RowDesc}" TextWrapping="Wrap" Margin="0,2,0,10"
+                                       Text="Scrivi la scorciatoia, uno spazio e cosa cercare: per esempio «yt gatti» cerca su YouTube, «w Roma» su Wikipedia. Nell'indirizzo, %s sta al posto delle parole cercate."/>
+                            <Grid Margin="0,0,0,4">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="70"/>
+                                    <ColumnDefinition Width="150"/>
+                                    <ColumnDefinition Width="*"/>
+                                    <ColumnDefinition Width="36"/>
+                                </Grid.ColumnDefinitions>
+                                <TextBlock Style="{StaticResource RowDesc}" Text="Scorciatoia"/>
+                                <TextBlock Grid.Column="1" Style="{StaticResource RowDesc}" Text="Nome" Margin="8,0,0,0"/>
+                                <TextBlock Grid.Column="2" Style="{StaticResource RowDesc}" Text="Indirizzo di ricerca" Margin="8,0,0,0"/>
+                            </Grid>
+                            <StackPanel x:Name="KeywordsPanel"/>
+                            <StackPanel Orientation="Horizontal" Margin="0,8,0,0">
+                                <Button Style="{StaticResource FlatButton}" Content="+ Aggiungi scorciatoia" Click="KeywordAdd_Click"/>
+                                <Button Style="{StaticResource FlatButton}" Content="Ripristina quelle iniziali" Margin="8,0,0,0" Click="KeywordReset_Click"/>
+                            </StackPanel>
                         </StackPanel>
                     </Border>
                 </StackPanel>
@@ -353,6 +387,89 @@
                     </Border>
                 </StackPanel>
 
+                <!-- ===== Estensioni ===== -->
+                <StackPanel x:Name="SecExtensions" Tag="extensions" Visibility="Collapsed">
+                    <TextBlock Style="{StaticResource SectionTitle}" Text="Estensioni"/>
+                    <Border Style="{StaticResource Card}">
+                        <StackPanel Margin="0,8">
+                            <TextBlock Style="{StaticResource RowTitle}" Text="Aggiungi dal Chrome Web Store"/>
+                            <TextBlock Style="{StaticResource RowDesc}" Margin="0,2,0,8" TextWrapping="Wrap"
+                                       Text="Incolla l'indirizzo della pagina dell'estensione (chromewebstore.google.com/detail/…) o il suo id. Puoi anche aprire la pagina in LightWeb e usare il pulsante delle estensioni nella barra."/>
+                            <DockPanel>
+                                <Button x:Name="ExtAddBtn" DockPanel.Dock="Right" Style="{StaticResource PrimaryButton}" Content="Aggiungi" Margin="10,0,0,0" Click="ExtAdd_Click"/>
+                                <TextBox x:Name="ExtStoreBox" Style="{StaticResource Field}" KeyDown="ExtStoreBox_KeyDown"/>
+                            </DockPanel>
+                            <TextBlock x:Name="ExtStatus" Style="{StaticResource RowDesc}" Margin="0,8,0,0" Visibility="Collapsed" TextWrapping="Wrap"/>
+                            <StackPanel Orientation="Horizontal" Margin="0,12,0,0">
+                                <Button Style="{StaticResource FlatButton}" Content="Carica da una cartella…" Click="ExtFolder_Click"
+                                        ToolTip="Un'estensione spacchettata (cartella con manifest.json)"/>
+                                <Button Style="{StaticResource FlatButton}" Content="Apri il Chrome Web Store" Margin="8,0,0,0" Click="ExtStore_Click"/>
+                            </StackPanel>
+                        </StackPanel>
+                    </Border>
+                    <Border Style="{StaticResource Card}" Padding="10">
+                        <StackPanel>
+                            <TextBlock x:Name="ExtEmpty" Style="{StaticResource RowDesc}" Margin="10,8" Text="Nessuna estensione installata."/>
+                            <StackPanel x:Name="ExtPanel"/>
+                        </StackPanel>
+                    </Border>
+                    <Border Style="{StaticResource Card}">
+                        <StackPanel Margin="0,8">
+                            <TextBlock Style="{StaticResource RowTitle}" Text="Da sapere"/>
+                            <TextBlock Style="{StaticResource RowDesc}" Margin="0,4,0,0" TextWrapping="Wrap"
+                                       Text="Il motore di LightWeb (WebView2) supporta le estensioni solo in parte: funzionano bene quelle che lavorano sulle pagine (blocco annunci, temi, traduttori, gestori di password); quelle che gestiscono schede e finestre possono non funzionare. Nelle finestre private le estensioni sono spente."/>
+                        </StackPanel>
+                    </Border>
+                </StackPanel>
+
+                <!-- ===== Password ===== -->
+                <StackPanel x:Name="SecPasswords" Tag="passwords" Visibility="Collapsed">
+                    <TextBlock Style="{StaticResource SectionTitle}" Text="Password"/>
+                    <Border Style="{StaticResource Card}">
+                        <StackPanel>
+                            <CheckBox x:Name="OfferSaveCheck" Margin="0,12" Click="OfferSave_Click">
+                                <StackPanel>
+                                    <TextBlock Style="{StaticResource RowTitle}" Text="Proponi di salvare le password"/>
+                                    <TextBlock Style="{StaticResource RowDesc}" Text="Dopo un accesso LightWeb chiede se salvare la password; poi te la propone quando entri nel campo. Le password sono cifrate con il tuo account di Windows e non lasciano mai questo PC."/>
+                                </StackPanel>
+                            </CheckBox>
+                        </StackPanel>
+                    </Border>
+                    <DockPanel Margin="0,4,0,14">
+                        <StackPanel DockPanel.Dock="Right" Orientation="Horizontal">
+                            <Button Style="{StaticResource FlatButton}" Content="Aggiungi" Margin="10,0,0,0" Click="PasswordAdd_Click"/>
+                            <Button Style="{StaticResource FlatButton}" Content="Controlla" Margin="8,0,0,0" Click="PasswordCheck_Click"
+                                    ToolTip="Cerca password deboli, usate su più siti o finite in violazioni note"/>
+                            <Button Style="{StaticResource FlatButton}" Content="Importa…" Margin="8,0,0,0" Click="PasswordImport_Click"
+                                    ToolTip="File CSV esportato da Chrome, Brave, Edge, Firefox o Bitwarden"/>
+                            <Button Style="{StaticResource FlatButton}" Content="Esporta…" Margin="8,0,0,0" Click="PasswordExport_Click"/>
+                        </StackPanel>
+                        <Grid>
+                            <TextBox x:Name="PasswordSearch" Style="{StaticResource Field}" TextChanged="PasswordSearch_TextChanged"/>
+                            <TextBlock x:Name="PasswordSearchHint" Text="Cerca un sito o un nome utente" Foreground="{DynamicResource TextFaint}" Margin="12,0" VerticalAlignment="Center" IsHitTestVisible="False"/>
+                        </Grid>
+                    </DockPanel>
+                    <Border x:Name="PasswordCheckCard" Style="{StaticResource Card}" Visibility="Collapsed">
+                        <StackPanel Margin="0,8">
+                            <TextBlock x:Name="PasswordCheckTitle" Style="{StaticResource RowTitle}"/>
+                            <TextBlock x:Name="PasswordCheckText" Style="{StaticResource RowDesc}" Margin="0,4,0,0"/>
+                        </StackPanel>
+                    </Border>
+                    <Border Style="{StaticResource Card}" Padding="10">
+                        <StackPanel>
+                            <TextBlock x:Name="PasswordsEmpty" Style="{StaticResource RowDesc}" Margin="10,8"
+                                       Text="Nessuna password salvata. Quando accedi a un sito, LightWeb ti chiederà se salvarla; puoi anche importarle da un file CSV."/>
+                            <StackPanel x:Name="PasswordsPanel"/>
+                        </StackPanel>
+                    </Border>
+                    <Border x:Name="NeverCard" Style="{StaticResource Card}">
+                        <StackPanel Margin="0,8">
+                            <TextBlock Style="{StaticResource RowTitle}" Text="Siti per cui non salvare mai"/>
+                            <StackPanel x:Name="NeverPanel" Margin="0,6,0,0"/>
+                        </StackPanel>
+                    </Border>
+                </StackPanel>
+
                 <!-- ===== Importa da Brave ===== -->
                 <StackPanel x:Name="SecImport" Tag="import" Visibility="Collapsed">
                     <TextBlock Style="{StaticResource SectionTitle}" Text="Importa da Brave"/>
@@ -388,50 +505,12 @@
                         <StackPanel Margin="0,8">
                             <TextBlock Style="{StaticResource RowTitle}" Text="Cosa non si può importare"/>
                             <TextBlock Style="{StaticResource RowDesc}" Margin="0,4,0,0"
-                                       Text="Password salvate e accessi ai siti (cookie): Brave li cifra con una chiave che può usare solo Brave. Dopo l'import dovrai rifare l'accesso ai siti; LightWeb ti proporrà di salvare le password man mano. Per portarle tutte insieme, esportale da Brave (Impostazioni → Password) in un gestore di password come Bitwarden."/>
+                                       Text="Accessi ai siti (cookie): Brave li cifra con una chiave che può usare solo Brave, quindi dovrai rifare l'accesso ai siti. Le password invece si portano: in Brave apri Impostazioni → Password → ⋮ → Esporta password, poi in LightWeb Impostazioni → Password → Importa… e scegli il file (dopo, cancellalo: contiene le password in chiaro)."/>
                         </StackPanel>
                     </Border>
                 </StackPanel>
 
                 <!-- ===== Privacy e dati ===== -->
-                <!-- ===== Sincronizzazione ===== -->
-                <StackPanel x:Name="SecSync" Tag="sync" Visibility="Collapsed">
-                    <TextBlock Style="{StaticResource SectionTitle}" Text="Sincronizzazione"/>
-                    <Border Style="{StaticResource Card}">
-                        <StackPanel Margin="0,8">
-                            <TextBlock Style="{StaticResource RowDesc}" TextWrapping="Wrap" Margin="0,0,0,10"
-                                       Text="Preferiti, scorciatoie, impostazioni, temi e cronologia uguali su tutti i tuoi PC, anche con LightWeb per Linux. Scegli una cartella che tieni già sincronizzata (Google Drive, Syncthing, Dropbox, Nextcloud…) e indica la stessa cartella sugli altri PC. Le password non vengono sincronizzate."/>
-                            <DockPanel Style="{StaticResource Row}">
-                                <StackPanel DockPanel.Dock="Right" Orientation="Horizontal">
-                                    <Button x:Name="SyncOffButton" Style="{StaticResource FlatButton}" Content="Disattiva" Margin="0,0,8,0" Click="SyncOff_Click"/>
-                                    <Button Style="{StaticResource PrimaryButton}" Content="Scegli cartella…" Click="SyncPick_Click"/>
-                                </StackPanel>
-                                <StackPanel Margin="0,0,20,0">
-                                    <TextBlock Style="{StaticResource RowTitle}" Text="Cartella condivisa"/>
-                                    <TextBlock x:Name="SyncFolderText" Style="{StaticResource RowDesc}" TextWrapping="Wrap"/>
-                                </StackPanel>
-                            </DockPanel>
-                            <Border Height="1" Background="{DynamicResource Line}"/>
-                            <DockPanel Style="{StaticResource Row}">
-                                <TextBox x:Name="DeviceNameBox" DockPanel.Dock="Right" Style="{StaticResource Field}" Width="240" MaxLength="40" LostKeyboardFocus="DeviceName_LostFocus"/>
-                                <StackPanel Margin="0,0,20,0">
-                                    <TextBlock Style="{StaticResource RowTitle}" Text="Nome di questo PC"/>
-                                    <TextBlock Style="{StaticResource RowDesc}" Text="Come appare nell'elenco dei dispositivi sugli altri PC."/>
-                                </StackPanel>
-                            </DockPanel>
-                            <Border Height="1" Background="{DynamicResource Line}"/>
-                            <DockPanel Style="{StaticResource Row}">
-                                <Button x:Name="SyncNowButton" DockPanel.Dock="Right" Style="{StaticResource FlatButton}" Content="Sincronizza ora" Click="SyncNow_Click" VerticalAlignment="Top"/>
-                                <StackPanel Margin="0,0,20,0">
-                                    <TextBlock Style="{StaticResource RowTitle}" Text="Stato"/>
-                                    <TextBlock x:Name="SyncStatusText" Style="{StaticResource RowDesc}" TextWrapping="Wrap"/>
-                                    <StackPanel x:Name="SyncDevicesPanel" Margin="0,8,0,0"/>
-                                </StackPanel>
-                            </DockPanel>
-                        </StackPanel>
-                    </Border>
-                </StackPanel>
-
                 <StackPanel x:Name="SecPrivacy" Tag="privacy" Visibility="Collapsed">
                     <TextBlock Style="{StaticResource SectionTitle}" Text="Privacy e dati"/>
                     <Border Style="{StaticResource Card}">

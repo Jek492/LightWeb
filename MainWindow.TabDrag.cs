@@ -157,12 +157,29 @@ public partial class MainWindow
     void DragInStrip(BrowserTab tab, Point cursor)
     {
         if (Container(tab) is not { } c) return;
-        double x = Math.Clamp(TabStrip.PointFromScreen(cursor).X - _grab.X, 0, (_tabs.Count - 1) * SlotWidth);
-        int from = _tabs.IndexOf(tab);
-        int slot = Math.Clamp((int)Math.Round(x / SlotWidth), 0, _tabs.Count - 1);
-        if (slot != from)
+        // Le schede fissate (più strette) stanno all'inizio e non si scavalcano.
+        int pinned = PinnedCount;
+        double min = pinned * PinnedSlot;
+        double x = TabStrip.PointFromScreen(cursor).X - _grab.X - TabLeft(c); // sinistra dell'elemento (con l'eventuale etichetta)
+        double max = Container(_tabs[^1]) is { } lastC ? LayoutX(lastC) + lastC.ActualWidth - c.ActualWidth : x;
+        x = Math.Clamp(x, min, Math.Max(min, max));
+
+        // Le schede hanno larghezze diverse (etichette e gruppi chiusi): si scambia di posto con una vicina
+        // quando se ne supera la metà; un gruppo chiuso si scavalca tutto insieme.
+        for (int guard = 0; guard < _tabs.Count; guard++)
         {
-            MoveAnimated(from, slot);
+            int from = _tabs.IndexOf(tab), to = -1;
+            double center = x + c.ActualWidth / 2;
+            if (from + 1 < _tabs.Count && Container(_tabs[from + 1]) is { } rc && center > LayoutX(rc) + rc.ActualWidth / 2)
+                to = _tabs[from + 1].Group is { Collapsed: true } rg ? LastIndexOf(rg) : from + 1;
+            else if (from - 1 >= pinned)
+            {
+                var left = _tabs[from - 1];
+                int li = left.Group is { Collapsed: true } lg ? FirstIndexOf(lg) : from - 1;
+                if (Container(_tabs[li]) is { } lc && center < LayoutX(lc) + lc.ActualWidth / 2) to = li;
+            }
+            if (to < 0) break;
+            MoveAnimated(from, to);
             if (Container(tab) is not { } moved) return;
             c = moved;
             Panel.SetZIndex(c, 1);

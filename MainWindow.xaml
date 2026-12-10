@@ -8,8 +8,10 @@
         Loaded="Window_Loaded" Closing="Window_Closing" PreviewKeyDown="Window_PreviewKeyDown">
 
     <WindowChrome.WindowChrome>
+        <!-- Bordi sinistro, destro e inferiore lasciati a Windows: sono invisibili e stanno fuori dalla finestra,
+             così si ridimensiona da lì anche sopra la pagina web e la pagina arriva fino al bordo. -->
         <WindowChrome CaptionHeight="40" ResizeBorderThickness="6" GlassFrameThickness="0,0,0,1"
-                      CornerRadius="0" UseAeroCaptionButtons="False"/>
+                      CornerRadius="0" UseAeroCaptionButtons="False" NonClientFrameEdges="Left,Right,Bottom"/>
     </WindowChrome.WindowChrome>
 
     <Border x:Name="RootBorder">
@@ -37,10 +39,23 @@
                         </ItemsControl.ItemsPanel>
                         <ItemsControl.ItemTemplate>
                             <DataTemplate>
+                                <StackPanel x:Name="tabRoot" Orientation="Horizontal" VerticalAlignment="Bottom">
+                                <!-- Etichetta del gruppo (davanti alla sua prima scheda): clic = chiudi/apri, tasto destro = nome e colore -->
+                                <Border x:Name="groupChip" Visibility="Collapsed" Height="22" MinWidth="14" MaxWidth="140" Margin="4,0,6,6"
+                                        VerticalAlignment="Center" CornerRadius="7" Padding="8,0" Cursor="Hand"
+                                        Background="{Binding Group.Brush}" Tag="{Binding}" MouseDown="GroupChip_MouseDown"
+                                        ToolTip="Clic: comprimi o apri il gruppo&#x0a;Tasto destro: nome, colore e altro">
+                                    <TextBlock x:Name="groupName" Text="{Binding Group.Name}" Foreground="#202124" FontSize="12" FontWeight="SemiBold"
+                                               VerticalAlignment="Center" TextTrimming="CharacterEllipsis"/>
+                                </Border>
+                                <Grid x:Name="tabBox">
+                                <!-- Linea del colore del gruppo sotto la scheda -->
+                                <Rectangle x:Name="groupLine" Height="2.5" VerticalAlignment="Bottom" Margin="0,0,2,0"
+                                           Fill="{Binding Group.Brush}" RadiusX="1" RadiusY="1" Panel.ZIndex="1" IsHitTestVisible="False"/>
                                 <Border x:Name="tabBorder" Height="34" Margin="0,0,2,0" Padding="12,0,6,0"
                                         CornerRadius="9,9,0,0" Background="Transparent"
                                         Width="{Binding TabWidth, RelativeSource={RelativeSource AncestorType=Window}}"
-                                        Tag="{Binding}" MouseDown="Tab_MouseDown" ToolTip="{Binding Title}">
+                                        Tag="{Binding}" MouseDown="Tab_MouseDown" MouseEnter="Tab_MouseEnter" MouseLeave="Tab_MouseLeave">
                                     <DockPanel>
                                         <Button x:Name="closeBtn" DockPanel.Dock="Right" Style="{StaticResource IconButton}"
                                                 Width="22" Height="22" FontSize="8" Content="&#xE8BB;" Opacity="0"
@@ -68,7 +83,11 @@
                                         <TextBlock x:Name="incognito" DockPanel.Dock="Left" Text="&#xE727;" FontFamily="{StaticResource Icons}"
                                                    FontSize="12" Foreground="#B79CFF" Margin="0,0,7,0" VerticalAlignment="Center"
                                                    Visibility="Collapsed" ToolTip="Scheda in incognito"/>
-                                        <Grid DockPanel.Dock="Left" Width="16" Height="16" Margin="0,0,9,0">
+                                        <!-- In vista divisa con un'altra scheda -->
+                                        <TextBlock DockPanel.Dock="Right" Text="&#x25EB;" FontFamily="Segoe UI Symbol" FontSize="13"
+                                                   Foreground="{DynamicResource Accent}" Margin="0,0,4,1" VerticalAlignment="Center"
+                                                   Visibility="{Binding InSplit, Converter={StaticResource BoolToVis}}" ToolTip="In vista divisa"/>
+                                        <Grid x:Name="iconBox" DockPanel.Dock="Left" Width="16" Height="16" Margin="0,0,9,0">
                                             <Image x:Name="fav" Source="{Binding Favicon}" RenderOptions.BitmapScalingMode="HighQuality"/>
                                             <TextBlock x:Name="globe" Text="&#xE774;" FontFamily="{StaticResource Icons}" FontSize="14"
                                                        Foreground="{DynamicResource TextDim}" Visibility="Collapsed"
@@ -85,7 +104,29 @@
                                                    VerticalAlignment="Center" TextTrimming="CharacterEllipsis"/>
                                     </DockPanel>
                                 </Border>
+                                </Grid>
+                                </StackPanel>
                                 <DataTemplate.Triggers>
+                                    <DataTrigger Binding="{Binding Group}" Value="{x:Null}">
+                                        <Setter TargetName="groupLine" Property="Fill" Value="Transparent"/>
+                                    </DataTrigger>
+                                    <DataTrigger Binding="{Binding GroupStart}" Value="True">
+                                        <Setter TargetName="groupChip" Property="Visibility" Value="Visible"/>
+                                    </DataTrigger>
+                                    <DataTrigger Binding="{Binding Group.HasName}" Value="False">
+                                        <Setter TargetName="groupName" Property="Visibility" Value="Collapsed"/>
+                                    </DataTrigger>
+                                    <!-- Gruppo chiuso: resta solo l'etichetta -->
+                                    <DataTrigger Binding="{Binding GroupFolded}" Value="True">
+                                        <Setter TargetName="tabBox" Property="Visibility" Value="Collapsed"/>
+                                    </DataTrigger>
+                                    <MultiDataTrigger>
+                                        <MultiDataTrigger.Conditions>
+                                            <Condition Binding="{Binding GroupFolded}" Value="True"/>
+                                            <Condition Binding="{Binding GroupStart}" Value="False"/>
+                                        </MultiDataTrigger.Conditions>
+                                        <Setter TargetName="tabRoot" Property="Visibility" Value="Collapsed"/>
+                                    </MultiDataTrigger>
                                     <DataTrigger Binding="{Binding Favicon}" Value="{x:Null}">
                                         <Setter TargetName="globe" Property="Visibility" Value="Visible"/>
                                     </DataTrigger>
@@ -123,6 +164,16 @@
                                         <Setter TargetName="closeBtn" Property="Opacity" Value="1"/>
                                         <Setter TargetName="title" Property="Foreground" Value="{DynamicResource TextMain}"/>
                                     </DataTrigger>
+                                    <!-- Scheda fissata: solo l'icona, larghezza fissa (vedi PinnedWidth in MainWindow.xaml.cs) -->
+                                    <DataTrigger Binding="{Binding IsPinned}" Value="True">
+                                        <Setter TargetName="tabBorder" Property="Width" Value="40"/>
+                                        <Setter TargetName="tabBorder" Property="Padding" Value="0"/>
+                                        <Setter TargetName="closeBtn" Property="Visibility" Value="Collapsed"/>
+                                        <Setter TargetName="audioBtn" Property="Visibility" Value="Collapsed"/>
+                                        <Setter TargetName="incognito" Property="Visibility" Value="Collapsed"/>
+                                        <Setter TargetName="title" Property="Visibility" Value="Collapsed"/>
+                                        <Setter TargetName="iconBox" Property="Margin" Value="12,0,0,0"/>
+                                    </DataTrigger>
                                 </DataTemplate.Triggers>
                             </DataTemplate>
                         </ItemsControl.ItemTemplate>
@@ -133,6 +184,9 @@
                 </StackPanel>
 
                 <StackPanel Grid.Column="1" Orientation="Horizontal">
+                    <!-- Cerca tra le schede aperte di tutte le finestre (Ctrl+Maiusc+A) -->
+                    <Button x:Name="TabSearchBtn" Style="{StaticResource IconButton}" Width="30" Height="30" FontSize="11"
+                            Content="&#xE70D;" Margin="0,4,8,0" Click="TabSearch_Click" ToolTip="Cerca nelle schede (Ctrl+Maiusc+A)"/>
                     <Border x:Name="PrivateBadge" Visibility="Collapsed" Background="#3D2F55" CornerRadius="11"
                             Padding="10,0" Height="22" Margin="0,0,10,0" VerticalAlignment="Center">
                         <StackPanel Orientation="Horizontal">
@@ -156,7 +210,7 @@
 
                     <!-- A destra, da sinistra: scudo, notturna, download, menu (download, preferiti, cronologia, impostazioni) -->
                     <Button x:Name="MenuBtn" DockPanel.Dock="Right" Style="{StaticResource IconButton}" Content="&#xE700;"
-                            Click="MainMenu_Click" ToolTip="Menu: download, preferiti, cronologia e impostazioni (Alt+F)"/>
+                            Click="MainMenu_Click" ToolTip="Menu (Alt+F)"/>
                     <Button x:Name="DownloadBtn" DockPanel.Dock="Right" Style="{StaticResource IconButton}" Click="Downloads_Click" ToolTip="Download (Ctrl+J)">
                         <Grid>
                             <TextBlock x:Name="DownloadIcon" Text="&#xE896;" FontFamily="{StaticResource Icons}" FontSize="15"
@@ -167,6 +221,9 @@
                     </Button>
                     <Button x:Name="NightBtn" DockPanel.Dock="Right" Style="{StaticResource IconButton}" FontSize="15"
                             Content="&#xE706;" Click="Night_Click"/>
+                    <!-- Estensioni (visibile solo se ce n'è almeno una, o sulle pagine del Chrome Web Store) -->
+                    <Button x:Name="ExtensionsBtn" DockPanel.Dock="Right" Style="{StaticResource IconButton}" FontSize="15"
+                            Content="&#xEA86;" Click="Extensions_Click" ToolTip="Estensioni" Visibility="Collapsed"/>
                     <Button x:Name="ShieldBtn" DockPanel.Dock="Right" Style="{StaticResource IconButton}" Width="NaN"
                             Padding="10,0" Margin="4,0,1,0" Click="Shield_Click" ToolTip="Protezione">
                         <StackPanel Orientation="Horizontal">
@@ -225,8 +282,22 @@
                                 <ColumnDefinition Width="*"/>
                                 <ColumnDefinition Width="Auto"/>
                             </Grid.ColumnDefinitions>
-                            <TextBlock x:Name="SecurityIcon" Text="&#xE721;" FontFamily="{StaticResource Icons}" FontSize="12"
-                                       Foreground="{DynamicResource TextDim}" Margin="14,0,2,0" VerticalAlignment="Center"/>
+                            <!-- Lucchetto: clic per connessione, autorizzazioni e cookie del sito -->
+                            <Border x:Name="SiteInfoBtn" Margin="6,0,0,0" Padding="8,0" Height="26" CornerRadius="13" Cursor="Hand"
+                                    VerticalAlignment="Center" MouseLeftButtonUp="SiteInfo_Click">
+                                <Border.Style>
+                                    <Style TargetType="Border">
+                                        <Setter Property="Background" Value="Transparent"/>
+                                        <Style.Triggers>
+                                            <Trigger Property="IsMouseOver" Value="True">
+                                                <Setter Property="Background" Value="{DynamicResource Hover}"/>
+                                            </Trigger>
+                                        </Style.Triggers>
+                                    </Style>
+                                </Border.Style>
+                                <TextBlock x:Name="SecurityIcon" Text="&#xE721;" FontFamily="{StaticResource Icons}" FontSize="12"
+                                           Foreground="{DynamicResource TextDim}" VerticalAlignment="Center"/>
+                            </Border>
                             <TextBlock x:Name="Placeholder" Grid.Column="1" Foreground="{DynamicResource TextFaint}" FontSize="13" Margin="9,0,0,0"
                                        VerticalAlignment="Center" IsHitTestVisible="False" TextTrimming="CharacterEllipsis"/>
                             <TextBox x:Name="AddressBar" Grid.Column="1" Background="Transparent" BorderThickness="0"
@@ -236,9 +307,20 @@
                                      GotKeyboardFocus="AddressBar_GotKeyboardFocus"
                                      LostKeyboardFocus="AddressBar_LostKeyboardFocus"
                                      PreviewMouseLeftButtonDown="AddressBar_PreviewMouseLeftButtonDown"/>
-                            <Button x:Name="StarBtn" Grid.Column="2" Style="{StaticResource IconButton}" Width="28" Height="28"
-                                    Margin="0,0,3,0" FontSize="14" Content="&#xE734;" Foreground="{DynamicResource TextDim}"
-                                    Click="Star_Click" ToolTip="Aggiungi ai preferiti (Ctrl+D)"/>
+                            <StackPanel Grid.Column="2" Orientation="Horizontal">
+                                <!-- Compare solo quando la pagina non è al 100%: clic per tornare al 100% -->
+                                <Button x:Name="ZoomBadge" Style="{StaticResource BookmarkButton}" Height="24" Padding="8,0"
+                                        Margin="0,0,2,0" Visibility="Collapsed" Click="ZoomBadge_Click"
+                                        Foreground="{DynamicResource TextDim}" ToolTip="Clic per tornare al 100% (Ctrl+0)">
+                                    <StackPanel Orientation="Horizontal">
+                                        <TextBlock Text="&#xE71E;" FontFamily="{StaticResource Icons}" FontSize="11" VerticalAlignment="Center"/>
+                                        <TextBlock x:Name="ZoomBadgeText" Margin="5,0,0,0" FontSize="12" VerticalAlignment="Center"/>
+                                    </StackPanel>
+                                </Button>
+                                <Button x:Name="StarBtn" Style="{StaticResource IconButton}" Width="28" Height="28"
+                                        Margin="0,0,3,0" FontSize="14" Content="&#xE734;" Foreground="{DynamicResource TextDim}"
+                                        Click="Star_Click" ToolTip="Aggiungi ai preferiti (Ctrl+D)"/>
+                            </StackPanel>
                         </Grid>
                     </Border>
                 </DockPanel>
@@ -260,6 +342,78 @@
 
             <!-- ============ Contenuto web ============ -->
             <Grid x:Name="WebHost" Grid.Row="3" Background="{DynamicResource ToolbarBg}"/>
+
+            <!-- ============ Cerca nelle schede ============ -->
+            <Popup x:Name="TabSearchPopup" PlacementTarget="{Binding ElementName=TabSearchBtn}" Placement="Bottom"
+                   AllowsTransparency="True" StaysOpen="False" VerticalOffset="4" HorizontalOffset="-340">
+                <Border Margin="10,0,10,14" Background="{DynamicResource PanelBg}" BorderBrush="{DynamicResource Line}" BorderThickness="1"
+                        CornerRadius="12" Padding="8" Width="400">
+                    <Border.Effect>
+                        <DropShadowEffect BlurRadius="16" ShadowDepth="4" Opacity="0.45" Color="Black"/>
+                    </Border.Effect>
+                    <StackPanel>
+                        <Border Background="{DynamicResource FieldBg}" CornerRadius="8" Padding="10,0" Height="34" Margin="0,0,0,6">
+                            <DockPanel>
+                                <TextBlock Text="&#xE721;" FontFamily="{StaticResource Icons}" FontSize="12" Foreground="{DynamicResource TextDim}"
+                                           VerticalAlignment="Center" Margin="0,0,8,0"/>
+                                <Grid>
+                                    <TextBlock x:Name="TabSearchHint" Text="Cerca nelle schede" Foreground="{DynamicResource TextFaint}" FontSize="13"
+                                               VerticalAlignment="Center" IsHitTestVisible="False" Margin="2,0,0,0"/>
+                                    <TextBox x:Name="TabSearchBox" Background="Transparent" BorderThickness="0" FontSize="13"
+                                             Foreground="{DynamicResource TextMain}" CaretBrush="{DynamicResource TextStrong}" VerticalContentAlignment="Center"
+                                             TextChanged="TabSearchBox_TextChanged" PreviewKeyDown="TabSearchBox_PreviewKeyDown"/>
+                                </Grid>
+                            </DockPanel>
+                        </Border>
+                        <TextBlock x:Name="TabSearchEmpty" Text="Nessuna scheda trovata" Foreground="{DynamicResource TextDim}" FontSize="12"
+                                   Margin="10,8" Visibility="Collapsed"/>
+                        <ListBox x:Name="TabSearchList" Background="Transparent" BorderThickness="0" MaxHeight="420"
+                                 ScrollViewer.HorizontalScrollBarVisibility="Disabled">
+                            <ListBox.ItemContainerStyle>
+                                <Style TargetType="ListBoxItem">
+                                    <Setter Property="Focusable" Value="False"/>
+                                    <Setter Property="Template">
+                                        <Setter.Value>
+                                            <ControlTemplate TargetType="ListBoxItem">
+                                                <Border x:Name="b" Background="Transparent" CornerRadius="8" Padding="10,6" Cursor="Hand">
+                                                    <ContentPresenter/>
+                                                </Border>
+                                                <ControlTemplate.Triggers>
+                                                    <Trigger Property="IsMouseOver" Value="True">
+                                                        <Setter TargetName="b" Property="Background" Value="{DynamicResource Subtle}"/>
+                                                    </Trigger>
+                                                    <Trigger Property="IsSelected" Value="True">
+                                                        <Setter TargetName="b" Property="Background" Value="{DynamicResource Hover}"/>
+                                                    </Trigger>
+                                                </ControlTemplate.Triggers>
+                                            </ControlTemplate>
+                                        </Setter.Value>
+                                    </Setter>
+                                    <EventSetter Event="PreviewMouseLeftButtonUp" Handler="TabSearchItem_Click"/>
+                                </Style>
+                            </ListBox.ItemContainerStyle>
+                            <ListBox.ItemTemplate>
+                                <DataTemplate>
+                                    <DockPanel>
+                                        <Button DockPanel.Dock="Right" Style="{StaticResource IconButton}" Width="24" Height="24" FontSize="9"
+                                                Content="&#xE8BB;" Tag="{Binding}" Click="TabSearchClose_Click" ToolTip="Chiudi la scheda"/>
+                                        <Grid DockPanel.Dock="Left" Width="16" Height="16" Margin="0,0,10,0" VerticalAlignment="Center">
+                                            <TextBlock Text="&#xE774;" FontFamily="{StaticResource Icons}" FontSize="14" Foreground="{DynamicResource TextDim}"
+                                                       HorizontalAlignment="Center" VerticalAlignment="Center"
+                                                       Visibility="{Binding NoIcon, Converter={StaticResource BoolToVis}}"/>
+                                            <Image Source="{Binding Icon}" RenderOptions.BitmapScalingMode="HighQuality"/>
+                                        </Grid>
+                                        <StackPanel VerticalAlignment="Center">
+                                            <TextBlock Text="{Binding Title}" Foreground="{DynamicResource TextMain}" FontSize="13" TextTrimming="CharacterEllipsis"/>
+                                            <TextBlock Text="{Binding Sub}" Foreground="{DynamicResource TextDim}" FontSize="11" TextTrimming="CharacterEllipsis"/>
+                                        </StackPanel>
+                                    </DockPanel>
+                                </DataTemplate>
+                            </ListBox.ItemTemplate>
+                        </ListBox>
+                    </StackPanel>
+                </Border>
+            </Popup>
 
             <!-- ============ Suggerimenti della barra indirizzi ============ -->
             <Popup x:Name="SuggestPopup" PlacementTarget="{Binding ElementName=AddressBox}" Placement="Bottom"

@@ -13,6 +13,8 @@ public partial class App : Application
     public static FilterEngine Filters { get; } = new();
     public static HistoryStore History { get; private set; } = null!;
     public static BookmarkStore Bookmarks { get; private set; } = null!;
+    /// <summary>Password salvate (cifrate, mai sincronizzate).</summary>
+    public static PasswordStore Passwords { get; private set; } = null!;
     public static DownloadManager Downloads { get; } = new();
 
     /// <summary>Le impostazioni sono cambiate (da qualsiasi finestra): le finestre del browser si aggiornano.</summary>
@@ -33,6 +35,7 @@ public partial class App : Application
         return _envTask ??= CoreWebView2Environment.CreateAsync(null, Path.Combine(AppSettings.Dir, "Profile"),
             new CoreWebView2EnvironmentOptions
             {
+                AreBrowserExtensionsEnabled = true, // estensioni di Chrome (vedi Data/Extensions.cs)
                 // Le schede in background non si fermano: video, musica e timer continuano anche quando
                 // la scheda non è quella visibile.
                 AdditionalBrowserArguments = "--disable-background-media-suspend --disable-renderer-backgrounding " +
@@ -43,6 +46,9 @@ public partial class App : Application
                                              "BackgroundVideoPauseOptimization,BackgroundVideoTrackOptimization",
             });
     }
+
+    /// <summary>Il motore si è fermato: il prossimo GetEnvironmentAsync ne crea uno nuovo.</summary>
+    public static void ResetEnvironment() => _envTask = null;
 
     protected override void OnStartup(StartupEventArgs e)
     {
@@ -57,6 +63,8 @@ public partial class App : Application
         Settings = AppSettings.Load();
         History = new HistoryStore(Path.Combine(AppSettings.Dir, "history.db"));
         Bookmarks = BookmarkStore.Load();
+        Passwords = PasswordStore.Load();
+        Passwords.ImportFromEngine(Path.Combine(AppSettings.Dir, "Profile")); // una volta sola
         Downloads.Load();
         Themes.Apply(Settings.Theme, Settings.Accent);
         _appliedTheme = ThemeKey;
@@ -72,13 +80,32 @@ public partial class App : Application
         };
         _ = Filters.LoadAsync(forceUpdate: false);
 
-        var urls = e.Args.Where(a => !a.StartsWith('-')).ToList();
+        var urls = UrlArgs(e.Args);
         if (urls.Count == 0 && Settings.Startup == StartupMode.Restore && Settings.LastSession.Count > 0)
             urls = Settings.LastSession.ToList();
-        new MainWindow(isPrivate: false, urls).Show();
+        // I gruppi valgono per le schede dell'ultima sessione (anche al riavvio dopo un aggiornamento, che le passa come argomenti)
+        var groups = urls.Count > 0 && urls.SequenceEqual(Settings.LastSession) ? Settings.LastSessionGroups : null;
+        new MainWindow(isPrivate: false, urls, pinnedUrls: Settings.PinnedTabs, groups: groups).Show();
+
+        // I LightWeb avviati dopo (link da altre app, icona cliccata di nuovo) passano i loro argomenti a questo
+        SingleInstance.Listen(args => Current.Dispatcher.BeginInvoke(() => OnSecondLaunch(args)));
+        // La copia installata si registra in Windows come browser (compare tra le app predefinite)
+        if (DefaultBrowser.IsInstalledCopy && !DefaultBrowser.IsRegistered) DefaultBrowser.Register();
 
         Updater.Start();
-        SyncService.Start();
+    }
+
+    /// <summary>Argomenti che sono link o file (non opzioni): i file diventano indirizzi file:///.</summary>
+    static List<string> UrlArgs(IEnumerable<string> args) =>
+        args.Where(a => !a.StartsWith('-') && a.Trim().Length > 0)
+            .Select(a => File.Exists(a) ? new Uri(Path.GetFullPath(a)).AbsoluteUri : a)
+            .ToList();
+
+    static void OnSecondLaunch(string[] args)
+    {
+        var urls = UrlArgs(args);
+        if (urls.Count == 0) { OpenWindow(false); return; } // icona cliccata con LightWeb già aperto: nuova finestra
+        foreach (var u in urls) OpenUrl(u); // porta anche la finestra in primo piano
     }
 
     protected override void OnExit(ExitEventArgs e)
@@ -152,6 +179,7 @@ public partial class App : Application
         if (Settings.AutoRejectCookies) sb.Append(CookieReject.BuildScript(Settings.ShieldsDownSites));
         if (Settings.NightMode) sb.Append(NightMode.Script);
         sb.Append(LinkScript);
+        sb.Append(PasswordScript.Script);
         sb.Append(KeepPlayingScript);
         return sb.ToString();
     }
@@ -208,6 +236,12 @@ public partial class App : Application
 
     static IEnumerable<MainWindow> BrowserWindows => Current.Windows.OfType<MainWindow>();
 
+    /// <summary>Estensioni aggiunte o tolte: il pulsante nella barra compare o sparisce.</summary>
+    public static void RefreshExtensionButtons()
+    {
+        foreach (var w in BrowserWindows) w.RefreshExtensionsButton();
+    }
+
     /// <summary>Apre un indirizzo in una nuova scheda della finestra normale più recente.</summary>
     public static void OpenUrl(string url)
     {
@@ -215,6 +249,7 @@ public partial class App : Application
                 ?? BrowserWindows.LastOrDefault(x => !x.IsPrivate);
         if (w == null) { OpenWindow(false, url); return; }
         _ = w.OpenInNewTab(url);
+        if (w.WindowState == WindowState.Minimized) w.WindowState = WindowState.Normal;
         w.Activate();
     }
 

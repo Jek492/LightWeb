@@ -326,6 +326,9 @@
                                 <DockPanel>
                                     <TextBlock x:Name="Arrow" DockPanel.Dock="Right" Text="&#xE76C;" FontFamily="{StaticResource Icons}"
                                                FontSize="10" Margin="16,0,0,0" VerticalAlignment="Center" Visibility="Collapsed"/>
+                                    <!-- Scorciatoia da tastiera (o l'ora, nella cronologia), in grigio a destra -->
+                                    <TextBlock x:Name="Gesture" DockPanel.Dock="Right" Text="{TemplateBinding InputGestureText}"
+                                               Foreground="{DynamicResource TextFaint}" FontSize="12" Margin="24,0,0,0" VerticalAlignment="Center"/>
                                     <ContentPresenter DockPanel.Dock="Left" ContentSource="Icon" Width="16" Height="16" Margin="0,0,10,0"/>
                                     <ContentPresenter ContentSource="Header" RecognizesAccessKey="True" VerticalAlignment="Center">
                                         <ContentPresenter.Resources>
@@ -351,6 +354,11 @@
                             </Trigger>
                             <Trigger Property="Role" Value="SubmenuHeader">
                                 <Setter TargetName="Arrow" Property="Visibility" Value="Visible"/>
+                                <!-- Sulle voci con sottomenu c'è già la freccia: la scorciatoia resta nel suggerimento -->
+                                <Setter TargetName="Gesture" Property="Visibility" Value="Collapsed"/>
+                            </Trigger>
+                            <Trigger Property="InputGestureText" Value="">
+                                <Setter TargetName="Gesture" Property="Visibility" Value="Collapsed"/>
                             </Trigger>
                             <Trigger Property="IsEnabled" Value="False">
                                 <Setter Property="Opacity" Value="0.45"/>
