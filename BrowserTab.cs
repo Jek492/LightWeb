@@ -58,6 +58,13 @@ public sealed class BrowserTab : INotifyPropertyChanged
     public int ScriptVersion { get; set; } = -1;
     public Task? ScriptTask { get; set; }
 
+    // Script per sito (regole di un solo host, vedi App.SiteScript): host della pagina, host già considerati
+    // (pagina e riquadri) e script registrati. Le operazioni sono messe in fila in SiteTask.
+    public string? SiteMainHost { get; set; }
+    public HashSet<string> SiteHosts { get; } = new(StringComparer.OrdinalIgnoreCase);
+    public List<string> SiteScriptIds { get; } = new();
+    public Task? SiteTask { get; set; }
+
     /// <summary>Host della pagina principale (serve per capire se una richiesta è di terze parti).</summary>
     public string Host { get; set; } = "";
 

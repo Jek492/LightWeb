@@ -402,9 +402,74 @@ public partial class MainWindow : Window
             tab.ScriptId = null;
         }
         var script = App.ContentScript;
-        if (script.Length == 0) return;
-        try { tab.ScriptId = await core.AddScriptToExecuteOnDocumentCreatedAsync(script); }
-        catch (Exception ex) { App.Log(ex); }
+        if (script.Length > 0)
+        {
+            try { tab.ScriptId = await core.AddScriptToExecuteOnDocumentCreatedAsync(script); }
+            catch (Exception ex) { App.Log(ex); }
+        }
+        // Regole o impostazioni cambiate: anche gli script per sito si rifanno, per gli stessi host.
+        await QueueSite(tab, async c =>
+        {
+            var hosts = tab.SiteHosts.ToList();
+            ClearSiteScripts(tab, c);
+            foreach (var h in hosts) await AddSiteScript(tab, c, h);
+        });
+    }
+
+    // ================================================================== Script per sito
+
+    /// <summary>
+    /// Navigazione della pagina principale verso un altro host: via gli script del sito di prima, dentro quello
+    /// del nuovo. Dentro lo stesso sito non cambia nulla (e quindi non c'è nessuna corsa con la pagina che nasce).
+    /// </summary>
+    static Task SetMainSite(BrowserTab tab, string host)
+    {
+        if (string.Equals(tab.SiteMainHost, host, StringComparison.OrdinalIgnoreCase)) return tab.SiteTask ?? Task.CompletedTask;
+        tab.SiteMainHost = host;
+        return QueueSite(tab, async c =>
+        {
+            ClearSiteScripts(tab, c);
+            await AddSiteScript(tab, c, host);
+        });
+    }
+
+    /// <summary>Un riquadro (iframe) di un altro host: se quell'host ha regole proprie, si aggiungono.</summary>
+    static void AddFrameSite(BrowserTab tab, string host)
+    {
+        if (host.Length == 0 || tab.SiteHosts.Contains(host)) return;
+        _ = QueueSite(tab, c => AddSiteScript(tab, c, host));
+    }
+
+    static async Task AddSiteScript(BrowserTab tab, CoreWebView2 core, string host)
+    {
+        if (host.Length == 0 || !tab.SiteHosts.Add(host)) return;
+        var s = App.SiteScript(host);
+        if (s.Length > 0) tab.SiteScriptIds.Add(await core.AddScriptToExecuteOnDocumentCreatedAsync(s));
+    }
+
+    static void ClearSiteScripts(BrowserTab tab, CoreWebView2 core)
+    {
+        foreach (var id in tab.SiteScriptIds)
+            try { core.RemoveScriptToExecuteOnDocumentCreated(id); } catch { }
+        tab.SiteScriptIds.Clear();
+        tab.SiteHosts.Clear();
+    }
+
+    /// <summary>Le operazioni sugli script per sito di una scheda, una dopo l'altra.</summary>
+    static Task QueueSite(BrowserTab tab, Func<CoreWebView2, Task> op)
+    {
+        var prev = tab.SiteTask;
+        var view = tab.View;
+        return tab.SiteTask = Run();
+
+        async Task Run()
+        {
+            if (prev != null) { try { await prev; } catch { } }
+            // la scheda è stata messa a riposo nel frattempo: il motore nuovo ricomincia da zero (InitCore)
+            if (tab.View != view || view.CoreWebView2 is not { } core) return;
+            try { await op(core); }
+            catch (Exception ex) { App.Log(ex); }
+        }
     }
 
     // ================================================================== Nuova scheda e modalità notturna
@@ -853,6 +918,7 @@ public partial class MainWindow : Window
         {
             tab.PendingUri = e.Uri;
             tab.Host = HostOf(e.Uri);
+            _ = SetMainSite(tab, tab.Host); // regole proprie del sito (scriptlet, CSS)
             UpdateRequestFilter(tab); // sui siti con la protezione spenta le richieste non passano più di qui
             tab.Blocked = 0;
             tab.IsLoading = true;
@@ -923,11 +989,21 @@ public partial class MainWindow : Window
             deferral.Complete();
         };
 
-        // Lo script delle pagine deve essere registrato prima della prima navigazione.
+        // Riquadri di altri host (es. un lettore video incorporato): anche le loro regole proprie
+        core.FrameNavigationStarting += (_, e) => AddFrameSite(tab, HostOf(e.Uri));
+
+        // Lo script delle pagine deve essere registrato prima della prima navigazione,
+        // e con lui quello del sito che si sta per aprire.
         tab.ScriptId = null;
         tab.ScriptVersion = -1;
         tab.ScriptTask = null;
+        tab.SiteMainHost = null;
+        tab.SiteHosts.Clear();
+        tab.SiteScriptIds.Clear();
+        tab.SiteTask = null;
         await ApplyContentScripts(tab);
+        if (tab.View != view) return;
+        if (url != null) await SetMainSite(tab, HostOf(url));
         if (tab.View != view) return;
 
         if (url != null) core.Navigate(url);
@@ -987,8 +1063,7 @@ public partial class MainWindow : Window
             SetBackgroundState(t, !visible || WindowState == WindowState.Minimized);
             t.IsActive = on;
             // le schede senza motore (a riposo o non ancora caricate) restano nascoste; le altre restano vive sotto
-            if (!on && t.View.CoreWebView2 == null) t.View.Visibility = Visibility.Collapsed;
-            // Le schede in background chiedono al motore di usare meno memoria.
+            if (!on && t.View.CoreWebView2 == null) t.View.Visibility = Visibility.Collapsed;            // Le schede in background chiedono al motore di usare meno memoria.
             if (t.View.CoreWebView2 is { } c)
                 c.MemoryUsageTargetLevel = (visible || t.IsPlayingAudio) && WindowState != WindowState.Minimized
                     ? CoreWebView2MemoryUsageTargetLevel.Normal : CoreWebView2MemoryUsageTargetLevel.Low;

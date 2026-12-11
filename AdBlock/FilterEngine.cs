@@ -161,7 +161,9 @@ public sealed class FilterEngine
 
     /// <summary>
     /// Script da eseguire alla nascita di ogni pagina: aggiunge subito il foglio di stile che nasconde
-    /// gli spazi pubblicitari (generici e del sito). <paramref name="disabledSites"/>: siti con la protezione spenta.
+    /// gli spazi pubblicitari generici. I CSS dei singoli siti NON stanno qui (vedi BuildSiteScript):
+    /// questo script viene letto in ogni pagina e in ogni riquadro, e con i dati di tutti i siti pesava
+    /// ~1,6 MB di memoria per riquadro. <paramref name="disabledSites"/>: siti con la protezione spenta.
     /// </summary>
     public string BuildCosmeticScript(IEnumerable<string> disabledSites)
     {
@@ -169,18 +171,92 @@ public sealed class FilterEngine
         if (r == null) return "";
         if (_cosmeticVersion != Version || _cosmeticData == null)
         {
-            // Velocità: lo script viene letto dal motore in OGNI pagina e in ogni riquadro (iframe).
-            // I fogli di stile viaggiano come semplici stringhe (lettura quasi gratuita), non come un oggetto
-            // con migliaia di proprietà; i CSS per sito stanno in un'unica stringa "\u0002sito\u0001css…"
-            // in cui si cerca solo il sito aperto, senza decodificare tutto il resto.
-            var sites = new StringBuilder();
-            foreach (var (host, css) in r.SiteCss) sites.Append('\u0002').Append(host).Append('\u0001').Append(css);
-            _cosmeticData = $"const G={JsonSerializer.Serialize(r.GenericCss, Json)},S={JsonSerializer.Serialize(sites.ToString(), Json)}," +
+            _cosmeticData = $"const G={JsonSerializer.Serialize(r.GenericCss, Json)},S=\"\"," +
                             $"X={JsonSerializer.Serialize(r.NoCosmetic, Json)},XG={JsonSerializer.Serialize(r.NoGenericCosmetic, Json)};";
             _cosmeticVersion = Version;
         }
         var user = JsonSerializer.Serialize(disabledSites.Select(s => s.ToLowerInvariant()), Json);
         return CosmeticTemplate.Replace("__DATA__", _cosmeticData).Replace("__USER__", user);
+    }
+
+    /// <summary>
+    /// Script con le regole di UN sito (CSS per sito e scriptlet), registrato sulla scheda quando ci si naviga
+    /// (pagina principale o riquadro). Usa gli stessi modelli dello script completo, con i dati ridotti alle
+    /// chiavi di quell'host: nelle pagine di altri host non trova nulla e non fa niente.
+    /// Vuoto se il sito non ha regole proprie (la grande maggioranza).
+    /// </summary>
+    public string BuildSiteScript(string host, IEnumerable<string> disabledSites, bool cosmetic)
+    {
+        var r = _rules;
+        if (r == null || host.Length == 0) return "";
+        var keys = Keys(host.ToLowerInvariant());
+        var sb = new StringBuilder();
+        var user = JsonSerializer.Serialize(disabledSites.Select(s => s.ToLowerInvariant()), Json);
+
+        // Scriptlet: stessa tabella compatta di prima, con le sole chiamate di queste chiavi.
+        if (keys.Any(r.Scriptlets.ContainsKey))
+        {
+            var table = new StringBuilder("\n");
+            var offsets = new Dictionary<string, int>(StringComparer.Ordinal);
+            string Pack(Dictionary<string, List<string>> d)
+            {
+                var p = new StringBuilder("\n");
+                foreach (var k in keys)
+                {
+                    if (!d.TryGetValue(k, out var calls)) continue;
+                    p.Append(k).Append('\t');
+                    bool first = true;
+                    foreach (var call in calls.Distinct())
+                    {
+                        if (!offsets.TryGetValue(call, out var off))
+                        {
+                            offsets[call] = off = table.Length;
+                            table.Append(call).Append('\n');
+                        }
+                        if (!first) p.Append(',');
+                        p.Append(ToBase36(off));
+                        first = false;
+                    }
+                    p.Append('\n');
+                }
+                return p.ToString();
+            }
+            var s = Pack(r.Scriptlets);
+            var e = Pack(r.ScriptletExceptions);
+            var data = $"const T={JsonSerializer.Serialize(table.ToString(), Json)},S={JsonSerializer.Serialize(s, Json)},E={JsonSerializer.Serialize(e, Json)};";
+            sb.Append(ScriptletTemplate.Replace("__USER__", user).Replace("__DATA__", data));
+        }
+
+        // CSS del sito (nessun CSS generico: quello è nello script di tutte le pagine).
+        if (cosmetic)
+        {
+            var sites = new StringBuilder();
+            foreach (var k in keys)
+                if (r.SiteCss.TryGetValue(k, out var css)) sites.Append('\u0002').Append(k).Append('\u0001').Append(css);
+            if (sites.Length > 0)
+            {
+                var data = $"const G=\"\",S={JsonSerializer.Serialize(sites.ToString(), Json)}," +
+                           $"X={JsonSerializer.Serialize(r.NoCosmetic.Where(keys.Contains), Json)},XG=[];";
+                sb.Append(CosmeticTemplate.Replace("__DATA__", data).Replace("__USER__", user));
+            }
+        }
+        return sb.ToString();
+    }
+
+    /// <summary>Le chiavi con cui gli script cercano le regole di un host (stesso calcolo del JavaScript).</summary>
+    internal static List<string> Keys(string host)
+    {
+        var keys = new List<string>();
+        for (var p = host; ;)
+        {
+            keys.Add(p);
+            int j = p.LastIndexOf('.');
+            if (j > 0) keys.Add(p[..j] + ".*");
+            int i = p.IndexOf('.');
+            if (i < 0) break;
+            p = p[(i + 1)..];
+        }
+        return keys;
     }
 
     static readonly JsonSerializerOptions Json = new() { Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping };
@@ -224,6 +300,7 @@ public sealed class FilterEngine
     int _scriptletVersion = -1;
 
     /// <summary>
+    /// Versione con i dati di TUTTI i siti: LightWeb non la usa più (vedi BuildSiteScript), resta per le prove.
     /// Script degli "scriptlet" delle liste di uBlock (regole sito##+js(nome, argomenti)): piccoli interventi
     /// nella pagina per gli annunci che non si possono bloccare come richieste (es. Netflix, siti di streaming).
     /// Gira in ogni riquadro, prima degli script della pagina.

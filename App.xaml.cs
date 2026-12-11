@@ -93,6 +93,7 @@ public partial class App : Application
         if (DefaultBrowser.IsInstalledCopy && !DefaultBrowser.IsRegistered) DefaultBrowser.Register();
 
         Updater.Start();
+        StartIdleTrim();
     }
 
     /// <summary>Argomenti che sono link o file (non opzioni): i file diventano indirizzi file:///.</summary>
@@ -166,13 +167,21 @@ public partial class App : Application
     /// </summary>
     public static string ContentScript => _contentScript ??= BuildContentScript();
 
+    /// <summary>
+    /// Regole di un solo sito (scriptlet come gli spot di Netflix, CSS del sito): si registrano sulla scheda
+    /// quando ci si naviga. Vuoto se il sito non ne ha o la protezione è spenta.
+    /// </summary>
+    public static string SiteScript(string host) =>
+        Settings.AdblockEnabled && Filters.IsReady
+            ? Filters.BuildSiteScript(host, Settings.ShieldsDownSites, Settings.CosmeticFiltering)
+            : "";
+
     static string BuildContentScript()
     {
         var sb = new System.Text.StringBuilder();
         if (Settings.AdblockEnabled && Filters.IsReady)
         {
-            // Scriptlet prima di tutto: devono agire prima degli script della pagina (es. spot di Netflix)
-            sb.Append(Filters.BuildScriptletScript(Settings.ShieldsDownSites));
+            // Gli scriptlet e i CSS dei singoli siti stanno negli script per sito (SiteScript), non qui.
             if (Settings.CosmeticFiltering) sb.Append(Filters.BuildCosmeticScript(Settings.ShieldsDownSites));
             if (!Settings.IsShieldDown("youtube.com")) sb.Append(FilterEngine.YouTubeScript);
         }
@@ -273,17 +282,53 @@ public partial class App : Application
     [System.Runtime.InteropServices.DllImport("kernel32.dll")]
     static extern bool SetProcessWorkingSetSize(IntPtr process, nint min, nint max);
 
-    /// <summary>Compatta la memoria di .NET e restituisce a Windows le pagine non usate.</summary>
+    /// <summary>
+    /// Compatta la memoria di .NET e restituisce a Windows le pagine non usate.
+    /// La modalità Aggressive libera anche la memoria che il GC tiene da parte senza usarla:
+    /// misurato, ~60 MB in meno (gli oggetti vivi sono ~35 MB, il GC ne teneva impegnati ~90).
+    /// </summary>
     public static void TrimMemory()
     {
         try
         {
-            System.Runtime.GCSettings.LargeObjectHeapCompactionMode = System.Runtime.GCLargeObjectHeapCompactionMode.CompactOnce;
-            GC.Collect(2, GCCollectionMode.Forced, blocking: true, compacting: true);
+            GC.Collect(2, GCCollectionMode.Aggressive, blocking: true, compacting: true);
             GC.WaitForPendingFinalizers();
             SetProcessWorkingSetSize(System.Diagnostics.Process.GetCurrentProcess().Handle, -1, -1);
         }
         catch { }
+    }
+
+    [System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential)]
+    struct LastInputInfo { public uint Size; public uint Time; }
+
+    [System.Runtime.InteropServices.DllImport("user32.dll")]
+    static extern bool GetLastInputInfo(ref LastInputInfo info);
+
+    /// <summary>Da quanto tempo l'utente non tocca mouse e tastiera (in tutto Windows).</summary>
+    static TimeSpan UserIdleTime()
+    {
+        var li = new LastInputInfo { Size = (uint)System.Runtime.InteropServices.Marshal.SizeOf<LastInputInfo>() };
+        return GetLastInputInfo(ref li) ? TimeSpan.FromMilliseconds(unchecked((uint)Environment.TickCount - li.Time)) : TimeSpan.Zero;
+    }
+
+    /// <summary>
+    /// Ogni tanto, se LightWeb non è in uso (finestre in secondo piano o utente fermo) e il GC tiene da parte
+    /// molta memoria che non usa, la si restituisce. Mai mentre si sta usando il browser: la pulizia
+    /// ferma la finestra per qualche decina di millisecondi.
+    /// </summary>
+    static void StartIdleTrim()
+    {
+        var timer = new System.Windows.Threading.DispatcherTimer(System.Windows.Threading.DispatcherPriority.ApplicationIdle)
+        { Interval = TimeSpan.FromSeconds(45) };
+        timer.Tick += (_, _) =>
+        {
+            bool inUse = BrowserWindows.Any(w => w.IsActive && w.WindowState != WindowState.Minimized);
+            if (inUse && UserIdleTime() < TimeSpan.FromSeconds(30)) return;
+            long unused = GC.GetGCMemoryInfo().TotalCommittedBytes - GC.GetTotalMemory(false);
+            if (unused < 24L * 1024 * 1024) return;
+            TrimMemory();
+        };
+        timer.Start();
     }
 
     /// <summary>Se tutte le finestre sono ridotte a icona, LightWeb non è in uso: si libera la memoria.</summary>
