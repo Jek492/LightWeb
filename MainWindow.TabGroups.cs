@@ -20,11 +20,13 @@ public partial class MainWindow
 
     void OnTabsChanged(NotifyCollectionChangedEventArgs e)
     {
+        bool animate = TakeTabAnimation();
         if (e.Action is NotifyCollectionChangedAction.Add or NotifyCollectionChangedAction.Move
             && e.NewItems?[0] is BrowserTab t && _tabs.Contains(t))
             FitIntoGroups(t);
+        if (animate) AnimateTabChange(e); // prima che cambi la disposizione (vedi SlideRemaining)
         RefreshGroups();
-        RecomputeTabWidth();
+        RecomputeTabWidth(animate);
     }
 
     /// <summary>

@@ -85,6 +85,9 @@ public sealed class BrowserTab : INotifyPropertyChanged
     ImageSource? _favicon;
     public ImageSource? Favicon { get => _favicon; set => Set(ref _favicon, value); }
 
+    /// <summary>Fase del caricamento della pagina (per la barra di caricamento, vedi MainWindow.LoadBar.cs).</summary>
+    public LoadStage LoadStage { get; set; }
+
     bool _isLoading;
     public bool IsLoading { get => _isLoading; set => Set(ref _isLoading, value); }
 

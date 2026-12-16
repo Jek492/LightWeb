@@ -29,10 +29,10 @@ public sealed class AppSettings
     public List<string> PinnedTabs { get; set; } = new();
     public bool ShowBookmarksBar { get; set; } = true;
     /// <summary>Dopo quanti minuti in background una scheda va a riposo (0 = mai).</summary>
-    public int SleepTabsAfterMinutes { get; set; } = 0;
+    public int SleepTabsAfterMinutes { get; set; } = 60;
     /// <summary>Versione del file delle impostazioni (per cambiare i default di chi aggiorna).</summary>
     public int SettingsVersion { get; set; }
-    const int CurrentSettingsVersion = 2;
+    const int CurrentSettingsVersion = 3;
     /// <summary>La nuova scheda mostra le scorciatoie rapide (altrimenti apre la pagina iniziale).</summary>
     public bool NewTabShortcuts { get; set; } = true;
     /// <summary>Scorciatoie della pagina Nuova scheda (null = non ancora create: si parte dai siti più visitati).</summary>
@@ -114,6 +114,9 @@ public sealed class AppSettings
                     s.SleepTabsAfterMinutes = 0;
                     s.AutoRejectCookies = true;
                 }
+                // Versione 3: le schede non usate da un'ora (senza audio né video) vanno a riposo:
+                // ognuna tiene occupati ~65 MB di GPU più la RAM della pagina.
+                if (s.SettingsVersion < 3 && s.SleepTabsAfterMinutes == 0) s.SleepTabsAfterMinutes = 60;
                 s.SettingsVersion = CurrentSettingsVersion;
                 return s;
             }

@@ -20,6 +20,12 @@ public partial class App : Application
     /// <summary>Le impostazioni sono cambiate (da qualsiasi finestra): le finestre del browser si aggiornano.</summary>
     public static event Action? SettingsChanged;
 
+    /// <summary>
+    /// Prove automatiche (variabile LIGHTWEB_OFFSCREEN): le finestre sono invisibili e non si attivano,
+    /// così le prove non disturbano chi sta usando il PC.
+    /// </summary>
+    public static bool Offscreen { get; } = !string.IsNullOrEmpty(Environment.GetEnvironmentVariable("LIGHTWEB_OFFSCREEN"));
+
     static Task<CoreWebView2Environment>? _envTask;
     static SettingsWindow? _settingsWindow;
 
@@ -80,6 +86,7 @@ public partial class App : Application
         };
         _ = Filters.LoadAsync(forceUpdate: false);
 
+        StartupTrace.Mark("dati caricati");
         var urls = UrlArgs(e.Args);
         if (urls.Count == 0 && Settings.Startup == StartupMode.Restore && Settings.LastSession.Count > 0)
             urls = Settings.LastSession.ToList();
@@ -259,7 +266,7 @@ public partial class App : Application
         if (w == null) { OpenWindow(false, url); return; }
         _ = w.OpenInNewTab(url);
         if (w.WindowState == WindowState.Minimized) w.WindowState = WindowState.Normal;
-        w.Activate();
+        if (!Offscreen) w.Activate();
     }
 
     public static CoreWebView2Profile? GetProfile() =>

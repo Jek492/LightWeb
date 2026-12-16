@@ -124,7 +124,7 @@
                             <StackPanel Margin="0,12">
                                 <TextBlock Style="{StaticResource RowTitle}" Text="Risparmio memoria"/>
                                 <TextBlock Style="{StaticResource RowDesc}" TextWrapping="Wrap" Margin="0,0,0,6"
-                                           Text="Di base le schede restano sempre attive. Se vuoi risparmiare RAM, quelle che non usi da un po' possono andare a riposo e si ricaricano quando ci clicchi (quelle che riproducono audio o video restano comunque attive)."/>
+                                           Text="Le schede che non usi da un po' vanno a riposo per liberare memoria e si ricaricano quando ci clicchi. Quelle che riproducono audio o video restano sempre attive."/>
                                 <StackPanel x:Name="SleepPanel" Orientation="Horizontal">
                                     <RadioButton GroupName="sleep" Tag="15" Content="Dopo 15 minuti" Margin="0,0,18,0" Checked="Sleep_Checked"/>
                                     <RadioButton GroupName="sleep" Tag="30" Content="Dopo 30 minuti" Margin="0,0,18,0" Checked="Sleep_Checked"/>

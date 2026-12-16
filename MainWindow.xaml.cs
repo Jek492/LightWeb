@@ -68,12 +68,14 @@ public partial class MainWindow : Window
         _startPinned = isPrivate ? new() : pinnedUrls?.ToList() ?? new();
         InitializeComponent();
         if (AppIcon.Current != null) Icon = AppIcon.Current; // icona del colore d'accento
+        if (App.Offscreen) ShowActivated = false; // e invisibile: vedi OnSourceInitialized
 
         TabStrip.ItemsSource = _tabs;
         SuggestList.ItemsSource = _suggestions;
         DownloadsList.ItemsSource = App.Downloads.Items;
         _tabs.CollectionChanged += (_, e) => OnTabsChanged(e);
         InitTabDrag();
+        InitTabAnimations();
         InitSplit();
         StateChanged += (_, _) => { ApplyWindowState(); ApplyMemoryLevel(); };
         SizeChanged += (_, _) => FitContent();
@@ -132,6 +134,9 @@ public partial class MainWindow : Window
     {
         base.OnSourceInitialized(e);
         var hwnd = new WindowInteropHelper(this).Handle;
+        // Prove automatiche: finestra invisibile (come quelle degli altri desktop virtuali) ma disegnata normalmente,
+        // così si può fotografare con PrintWindow senza che compaia sullo schermo.
+        if (App.Offscreen) { int cloak = 1; DwmSetWindowAttribute(hwnd, 13 /* DWMWA_CLOAK */, ref cloak, sizeof(int)); }
         int round = 2;
         Themes.ApplyTitleBar(this);                               // bordo chiaro o scuro come il tema
         DwmSetWindowAttribute(hwnd, 33, ref round, sizeof(int)); // angoli arrotondati (Windows 11)
@@ -139,6 +144,7 @@ public partial class MainWindow : Window
 
     async void Window_Loaded(object sender, RoutedEventArgs e)
     {
+        StartupTrace.Mark("finestra caricata");
         try
         {
             _env = await App.GetEnvironmentAsync();
@@ -159,13 +165,18 @@ public partial class MainWindow : Window
         }
 
         var urls = _startUrls.Count > 0 ? _startUrls : new List<string> { Settings.HomePage };
-        // Si carica solo la prima scheda: le altre partono quando vengono aperte.
-        for (int i = 0; i < urls.Count; i++)
-            await NewTab(ToUrl(urls[i]), activate: i == 0, lazy: true);
-        RestoreGroups(_startGroups);
-        // Le schede fissate, a sinistra: si caricano anche loro solo quando vengono aperte.
-        for (int i = 0; i < _startPinned.Count; i++)
-            await NewTab(ToUrl(_startPinned[i]), activate: false, index: i, lazy: true, pinned: true);
+        _bulkTabs = true; // le schede ripristinate compaiono subito, senza animazioni
+        try
+        {
+            // Si carica solo la prima scheda: le altre partono quando vengono aperte.
+            for (int i = 0; i < urls.Count; i++)
+                await NewTab(ToUrl(urls[i]), activate: i == 0, lazy: true);
+            RestoreGroups(_startGroups);
+            // Le schede fissate, a sinistra: si caricano anche loro solo quando vengono aperte.
+            for (int i = 0; i < _startPinned.Count; i++)
+                await NewTab(ToUrl(_startPinned[i]), activate: false, index: i, lazy: true, pinned: true);
+        }
+        finally { _bulkTabs = false; }
     }
 
     // ================================================================== Memoria
@@ -182,6 +193,8 @@ public partial class MainWindow : Window
         foreach (var t in _tabs.ToList())
         {
             if (t == _active || t.IsAsleep || t.IsPrivate || t.View.CoreWebView2 is not { } core) continue;
+            // L'altra metà della vista divisa si vede: non è in background.
+            if (SplitShown && InSplit(t)) { t.HiddenSince = now; continue; }
             // Musica o caricamento in corso: la scheda resta attiva.
             if (core.IsDocumentPlayingAudio || t.IsLoading) { t.HiddenSince = now; continue; }
             if ((now - t.HiddenSince).TotalMinutes < sleepAfter) continue;
@@ -306,7 +319,7 @@ public partial class MainWindow : Window
 
     void TabBar_SizeChanged(object sender, SizeChangedEventArgs e) => RecomputeTabWidth();
 
-    void RecomputeTabWidth()
+    void RecomputeTabWidth(bool animate = false)
     {
         if (_tabs.Count == 0) return;
         double reserved = 138 + 40 + 60 + (IsPrivate ? 90 : 0); // pulsanti finestra, "+", zona di trascinamento, badge
@@ -315,7 +328,10 @@ public partial class MainWindow : Window
         // Etichette dei gruppi; le schede dei gruppi chiusi non occupano spazio
         reserved += _tabs.Where(t => t.GroupStart).Sum(t => ChipWidth(t.Group!));
         int normal = Math.Max(1, _tabs.Count(t => !t.IsPinned && !t.GroupFolded));
-        TabWidth = Math.Clamp((TabBar.ActualWidth - reserved) / normal - 2, 56, 230);
+        var width = Math.Clamp((TabBar.ActualWidth - reserved) / normal - 2, 56, 230);
+        // Dopo una chiusura col mouse le schede non si allargano finché il mouse è sulla barra (vedi MainWindow.TabAnim.cs)
+        if (_holdTabWidth && width > _tabWidthTarget) return;
+        SetTabWidth(width, animate);
     }
 
     void SetFullscreen(bool on)
@@ -324,7 +340,7 @@ public partial class MainWindow : Window
         if (on == _fullscreen) return;
         _fullscreen = on;
         var vis = on ? Visibility.Collapsed : Visibility.Visible;
-        TabBar.Visibility = ToolBar.Visibility = vis;
+        TabBar.Visibility = ToolBar.Visibility = LoadBar.Visibility = vis;
         BookmarksBar.Visibility = on || !Settings.ShowBookmarksBar ? Visibility.Collapsed : Visibility.Visible;
         if (on)
         {
@@ -786,6 +802,7 @@ public partial class MainWindow : Window
                                   bool lazy = false, bool incognito = false, bool pinned = false)
     {
         var tab = new BrowserTab(CreateView()) { IsPrivate = IsPrivate || incognito, Owner = this, IsPinned = pinned };
+        _animateTabChange = true;
         // Le schede normali vanno sempre dopo quelle fissate (anche i link aperti da una scheda fissata).
         if (index is int i && i >= 0 && i <= _tabs.Count) _tabs.Insert(pinned ? i : Math.Max(i, PinnedCount), tab);
         else _tabs.Add(tab);
@@ -828,6 +845,7 @@ public partial class MainWindow : Window
         tab.SleepingUrl = url;
         tab.PendingUri = url;
         tab.IsLoading = false;
+        tab.LoadStage = LoadStage.Idle;
         tab.Suspended = false;
         var host = HostOf(url);
         if (tab.Title == "Nuova scheda" && host.Length > 0) tab.Title = AppSettings.SiteKey(host);
@@ -843,6 +861,7 @@ public partial class MainWindow : Window
         var old = tab.View;
         tab.View = CreateView();
         SetAsleep(tab, url);
+        if (tab == _active) UpdateLoadBar(animate: false);
         WebHost.Children.Remove(old);
         old.Dispose();
         if (InSplit(tab)) ApplySplitLayout();
@@ -869,6 +888,7 @@ public partial class MainWindow : Window
                 options.IsInPrivateModeEnabled = true;
             }
             await view.EnsureCoreWebView2Async(_env, options);
+            StartupTrace.Mark("prima scheda pronta");
         }
         catch (Exception ex)
         {
@@ -922,21 +942,31 @@ public partial class MainWindow : Window
             UpdateRequestFilter(tab); // sui siti con la protezione spenta le richieste non passano più di qui
             tab.Blocked = 0;
             tab.IsLoading = true;
+            // La pagina Nuova scheda è locale e compare subito: niente barra di caricamento
+            if (!NewTabPage.Is(e.Uri)) tab.Owner.SetLoadStage(tab, LoadStage.Started);
             if (tab == tab.Owner._active) tab.Owner.UpdateUi();
         };
         // Niente lampi bianchi: mentre la nuova pagina nasce lo sfondo è del colore del tema;
         // quando la pagina è pronta torna bianco (lo sfondo "normale" del web, per i siti che non ne hanno uno).
-        core.ContentLoading += (_, _) => { if (tab.View == view) view.DefaultBackgroundColor = LoadingBackground; };
+        core.ContentLoading += (_, _) =>
+        {
+            if (tab.View != view) return;
+            view.DefaultBackgroundColor = LoadingBackground;
+            if (tab.LoadStage != LoadStage.Idle) tab.Owner.SetLoadStage(tab, LoadStage.Content);
+        };
         core.DOMContentLoaded += (_, _) =>
         {
             if (tab.View != view) return;
+            if (tab.LoadStage != LoadStage.Idle) tab.Owner.SetLoadStage(tab, LoadStage.Dom);
             view.DefaultBackgroundColor = PageBackground(core.Source);
             var w = tab.Owner;
             if (w.IsBackground(tab)) SetBackgroundState(tab, true); // la pagina nuova parte "in primo piano"
         };
         core.NavigationCompleted += (_, e) =>
         {
+            StartupTrace.Mark("prima pagina caricata");
             tab.IsLoading = false;
+            if (tab.View == view) tab.Owner.SetLoadStage(tab, LoadStage.Idle);
             if (NewTabPage.Is(core.Source)) tab.Favicon = AppIcon.Current; // non ha una favicon sua
             // Da Nuova scheda a un sito senza favicon (non arriva FaviconChanged): via l'icona di LightWeb
             else if (tab.Favicon == AppIcon.Current) tab.Favicon = null;
@@ -1072,6 +1102,7 @@ public partial class MainWindow : Window
         if (tab.IsAsleep) _ = Wake(tab);
         ApplySplitLayout();
         ClosePasswordPopups(keepPromptFor: true);
+        UpdateLoadBar(animate: false);
         _addressDirty = false;
         UpdateUi();
         if (focusAddress) Dispatcher.BeginInvoke(() => { AddressBar.Focus(); AddressBar.SelectAll(); });
@@ -1086,6 +1117,7 @@ public partial class MainWindow : Window
         RememberClosedTab(tab); // le schede in incognito non si possono riaprire
         SplitTabGone(tab);
 
+        _animateTabChange = true;
         _tabs.Remove(tab);
         WebHost.Children.Remove(tab.View);
         tab.View.Dispose();
@@ -1098,7 +1130,7 @@ public partial class MainWindow : Window
     {
         if ((sender as FrameworkElement)?.Tag is not BrowserTab tab) return;
         HideTabPreview();
-        if (e.ChangedButton == MouseButton.Middle) CloseTab(tab);
+        if (e.ChangedButton == MouseButton.Middle) CloseTabWithMouse(tab);
         else if (e.ChangedButton == MouseButton.Left && tab.IsPinned) Activate(tab); // le schede fissate non si trascinano
         else if (e.ChangedButton == MouseButton.Left)
         {
@@ -1220,7 +1252,7 @@ public partial class MainWindow : Window
 
     void CloseTab_Click(object sender, RoutedEventArgs e)
     {
-        if ((sender as FrameworkElement)?.Tag is BrowserTab tab) CloseTab(tab);
+        if ((sender as FrameworkElement)?.Tag is BrowserTab tab) CloseTabWithMouse(tab);
     }
 
     async void NewTab_Click(object sender, RoutedEventArgs e) => await NewTab(NewTabUrl, focusAddress: true);
@@ -2145,7 +2177,8 @@ public partial class MainWindow : Window
     void AddressBar_GotKeyboardFocus(object sender, KeyboardFocusChangedEventArgs e)
     {
         // Con il focus si mostra l'indirizzo completo, pronto da modificare.
-        if (_active != null) AddressBar.Text = CurrentUrl(_active);
+        // Sulla pagina Nuova scheda la barra resta vuota (il suo indirizzo interno non interessa a nessuno).
+        if (_active != null) AddressBar.Text = NewTabPage.Is(CurrentUrl(_active)) ? "" : CurrentUrl(_active);
         AddressBar.SelectAll();
         _addressDirty = false;
     }
